@@ -55,8 +55,8 @@ def main(config):
 	logger.info(f"Number of inputs: {len(input_files)}")
 
 	# Compute assembly statistics
-	logger.info("Computing assembly statistics...")
-	assembly_statistics = ast.compute_assembly_stats(input_files, config.cpu_cores)
+	#logger.info("Computing assembly statistics...")
+	#assembly_statistics = ast.compute_assembly_stats(input_files, config.cpu_cores)
 
 	# Map input file paths to file basename without extension and MD5 file hash
 	input_file_ids = [(file, fo.file_basename(file, False)) for file in input_files]
@@ -102,9 +102,9 @@ def main(config):
 	logger.info(f"Genomic coordinates for the predicted CDSs saved to {cds_coordinates}")
 
 	# Add the CDS count to the assembly statistics
-	for gid in assembly_statistics:
-		# Add 0 if gene prediction failed or did not identify any genes
-		assembly_statistics[gid].append(cds_counts.get(gid, 0))
+	# for gid in assembly_statistics:
+	# 	# Add 0 if gene prediction failed or did not identify any genes
+	# 	assembly_statistics[gid].append(cds_counts.get(gid, 0))
 
 	# Filter FASTA files based on confidence threshold
 	grouped = {}
@@ -163,15 +163,15 @@ def main(config):
 					cds_counts[gid] = cds_counts[gid] - len(grouped[gid])
 
 	# Add the number of excluded CDSs to the assembly statistics
-	for gid in assembly_statistics:
-		assembly_statistics[gid].append(len(grouped.get(gid, [])))
+	# for gid in assembly_statistics:
+	# 	assembly_statistics[gid].append(len(grouped.get(gid, [])))
 
 	# Save assembly statistics
-	assembly_statistics_df = pd.DataFrame.from_dict(assembly_statistics, orient="index").reset_index()
-	assembly_statistics_df.columns = ct.ASSEMBLY_STATS_COLUMNS
+	# assembly_statistics_df = pd.DataFrame.from_dict(assembly_statistics, orient="index").reset_index()
+	# assembly_statistics_df.columns = ct.ASSEMBLY_STATS_COLUMNS
 	assembly_statistics_outfile = fo.join_paths(config.output_directory, [gct.ASSEMBLY_STATS_BASENAME])
-	assembly_statistics_df.to_csv(assembly_statistics_outfile, sep='\t', index=False)
-	logger.info(f"Assembly statistics saved to {assembly_statistics_outfile}")
+	# assembly_statistics_df.to_csv(assembly_statistics_outfile, sep='\t', index=False)
+	# logger.info(f"Assembly statistics saved to {assembly_statistics_outfile}")
 
 	logger.info(f"Gene prediction results available in {config.output_directory}")
 

@@ -13,6 +13,8 @@ Code documentation
 
 
 import os
+import struct
+import binascii
 from collections import Counter
 
 try:
@@ -27,7 +29,7 @@ except ModuleNotFoundError:
 								 fasta_operations as fao)
 
 
-def select_representatives(kmers, reps_groups, clustering_sim):
+def select_representatives(minimizers, representatives, clustering_threshold):
 	"""Determine the clusters a sequence can be added to.
 
 	Determines the set of clusters that a sequence can be
@@ -57,18 +59,17 @@ def select_representatives(kmers, reps_groups, clustering_sim):
 		and the decimal proportion of shared distinct
 		kmers.
 	"""
-	current_reps = [reps_groups[k] for k in kmers if k in reps_groups]
+	current_reps = [representatives.get(kmer, []) for kmer in minimizers]
 	current_reps = im.flatten_list(current_reps)
 
-	# count number of kmer hits per representative
+	# Count number of kmer hits per representative
 	counts = Counter(current_reps)
-	selected_reps = [(k, v/len(kmers))
-					 for k, v in counts.items()
-					 if v/len(kmers) >= clustering_sim]
+	selected_reps = [(k, round(v/len(minimizers), 3)) for k, v in counts.items()
+						if v/len(minimizers) >= clustering_threshold]
 
-	# sort by identifier and then by similarity to always get same order
-	selected_reps = sorted(selected_reps, key=lambda x: x[0])
-	selected_reps = sorted(selected_reps, key=lambda x: x[1], reverse=True)
+	# Sort by identifier and then by similarity to always get same order
+	selected_reps.sort()
+	selected_reps.sort(key=lambda x: x[1], reverse=True)
 
 	return selected_reps
 
@@ -158,221 +159,27 @@ def intra_cluster_sim(clusters, sequences, word_size, intra_filter):
 	return [excluded_seqids, excluded_sims]
 
 
-# change name and add parameter to accept k-mer sampling used to cluster?
-def minimizer_clustering(sorted_sequences, word_size, window_size, position,
-						 offset, clusters, reps_sequences, reps_groups,
-						 seq_num_cluster, clustering_sim, grow):
-	"""Cluster sequences based on shared distinct minimizers.
+def write_clusters_tsv(clusters, outfile):
+	""""""
+	with open(outfile, "wb", buffering=4 * 1024 * 1024) as outfile:
+		hexlify = binascii.hexlify
+		for repid, members in clusters.items():
+			rep_hex = hexlify(repid)
+			if members is None:
+				outfile.write(b"%b\t0\n" % rep_hex)
+				continue
 
-	Parameters
-	----------
-	sorted_sequences : dict
-		Dictionary with sequence identifiers as keys and
-		sequences as values. Sorted by decreasing sequence
-		length.
-	word_size : int
-		Value k for the kmer size.
-	window_size : int
-		Window size used to determine minimizers.
-	position : bool
-		If minimizer sequence position should be stored.
-	offset : int
-		Value to indicate offset of consecutive kmers.
-	clusters : dict
-		Dictionary with the identifiers of sequences
-		that are cluster representatives as keys and
-		a list with tuples as values. Each tuple has
-		the identifier of a sequence that was added to
-		the cluster, the decimal proportion of shared
-		distinct minimizers and the length of the clustered
-		sequence. This dictionary should be empty at the
-		start of the clustering step during the CreateSchema
-		process. For the AlleleCall process, the dictionary
-		should contain the identifiers of the loci
-		representatives.
-	reps_sequences : dict
-		Dictionary with the identifiers of sequences
-		that are cluster representatives as keys and
-		their sequences as values. This dictionary should
-		be empty at the start of the clustering step
-		during the CreateSchema process. For the AlleleCall
-		process, the dictionary should contain the
-		identifiers of the loci representatives as keys
-		and their sequences as values.
-	reps_groups : dict
-		Dictionary with kmers as keys and a list with
-		identifiers of sequences that contain that kmer
-		as values. This dictionary should be empty at the
-		start of the clustering step during the CreateSchema
-		process. For the AlleleCall process, the dictionary
-		should contain all kmers contained in the set of
-		the schema's representatives sequences.
-	seq_num_cluster : int
-		Maximum number of clusters that a sequence can be
-		added to.
-	clustering_sim : float
-		Similarity threshold to cluster a sequence into
-		a cluster.
-
-	Returns
-	-------
-	A list with the following elements:
-		clusters : dict
-			Dictionary with the identifiers of sequences
-			that are clusters representatives as keys and
-			a list with tuples as values. Each tuple has
-			the identifier of a sequence that was added to
-			the cluster, the decimal proportion of shared
-			distinct minimizers and the length of the clustered
-			sequence.
-		reps_sequences : dict
-			Dictionary with the identifiers of sequences
-			that are cluster representatives as keys and
-			their sequences as values.
-		reps_groups : dict
-			Dictionary with kmers as keys and a list with
-			identifiers of sequences that contain that kmer
-			as values.
-	"""
-	for protid, protein in sorted_sequences.items():
-
-		minimizers = im.determine_minimizers(protein, window_size,
-											 word_size, offset=offset,
-											 position=position)
-
-		distinct_minimizers = set(minimizers)
-
-		selected_reps = select_representatives(distinct_minimizers,
-											   reps_groups,
-											   clustering_sim)
-
-		top = (len(selected_reps)
-			   if len(selected_reps) < seq_num_cluster
-			   else seq_num_cluster)
-
-		# Sort to get most similar at index 0
-		if len(selected_reps) > 0:
-			for i in range(0, top):
-				clusters[selected_reps[i][0]].append((protid,
-													  selected_reps[i][1],
-													  len(protein),
-													  len(minimizers),
-													  len(distinct_minimizers)))
-####
-			# if len(selected_reps) > 1:
-			#     for i in range(0, top):
-			#         several.setdefault(protid, []).append(selected_reps[i][0])
-####
-		else:
-			if grow is True:
-				for k in distinct_minimizers:
-					reps_groups.setdefault(k, []).append(protid)
-
-				clusters[protid] = [(protid, 1.0, len(protein),
-									len(minimizers), len(distinct_minimizers))]
-				reps_sequences[protid] = protein
-
-	return [clusters, reps_sequences, reps_groups]
-
-
-def clusterer(sorted_sequences, word_size, window_size,
-			  clustering_sim, representatives, grow,
-			  offset, position, seq_num_cluster):
-	"""Cluster sequences based on shared distinct minimizers.
-
-	Parameters
-	----------
-	sorted_sequences : dict
-		Dictionary with sequence identifiers as keys and
-		sequences as values. Sorted by decreasing sequence
-		length.
-	word_size : int
-		Value k for the kmer size.
-	window_size : int
-		Window size used to determine minimizers.
-	clustering_sim : float
-		Similarity threshold to cluster a sequence into
-		a cluster.
-	representatives : dict
-		Dictionary with kmers as keys and a list with
-		identifiers of sequences that contain that kmer
-		as values.
-	grow : bool
-		If it is allowed to create new clusters.
-	offset : int
-		Value to indicate offset of consecutive kmers.
-	position : bool
-		If minimizer sequence position should be stored.
-	seq_num_cluster : int
-		Maximum number of clusters that a sequence can be
-		added to.
-
-	Returns
-	-------
-	A list with the following elements:
-		clusters : dict
-			Dictionary with the identifiers of sequences
-			that are cluster representatives as keys and
-			a list with tuples as values. Each tuple has
-			the identifier of a sequence that was added to
-			the cluster, the decimal proportion of shared
-			distinct minimizers and the length of the clustered
-			sequence.
-		reps_sequences : dict
-			Dictionary with the identifiers of sequences
-			that are cluster representatives as keys and
-			their sequences as values.
-	"""
-	clusters = {}
-	reps_sequences = {}
-	if representatives is None:
-		reps_groups = {}
-	else:
-		reps_groups = representatives
-		clusters_ids = set(im.flatten_list(list(reps_groups.values())))
-		clusters = {rep: [] for rep in clusters_ids}
-
-	cluster_results = minimizer_clustering(sorted_sequences, word_size,
-										   window_size, position,
-										   offset, clusters,
-										   reps_sequences, reps_groups,
-										   seq_num_cluster, clustering_sim,
-										   grow)
-
-	return cluster_results[0:2]
-
-
-def write_clusters(clusters, outfile):
-	"""Write information about clusters to file.
-
-	Parameters
-	----------
-	clusters : dict
-		Dictionary with the identifiers of sequences
-		that are cluster representatives as keys and
-		a list with tuples as values. Each tuple has
-		the identifier of a sequence that was added to
-		the cluster, the decimal proportion of shared
-		distinct kmers/minimizers and the length of the
-		clustered sequence.
-	outfile : str
-		Path to the file that will be created to save
-		information about clusters.
-	"""
-	cluster_lines = []
-	for rep, seqids in clusters.items():
-		current_cluster = []
-		current_cluster.append('>{0}'.format(rep))
-		clustered = [', '.join(['{}']*len(s)).format(*s) for s in seqids]
-		current_cluster.extend(clustered)
-		cluster_lines.append(current_cluster)
-
-	# sort by number of lines to get clusters with more sequences first
-	cluster_lines = im.sort_iterable(cluster_lines, sort_key=lambda x: len(x), reverse=True)
-	cluster_lines = im.flatten_list(cluster_lines)
-	cluster_text = im.join_list(cluster_lines, '\n')
-
-	fo.write_to_file(cluster_text, outfile, 'w', '\n')
+			seqids, scores = members
+			count = len(scores)
+			# Use memoryview to avoid allocating a new bytearray object each iteration
+			# memoryview creates a view pointing directly to the 16 bytes. no data copying
+			# Cannot resize bytearray while using memoryview. so this strategy is only valid for read-only
+			mv = memoryview(seqids)
+			pairs = b",".join(
+				b"%b:%.4f" % (hexlify(mv[i * 16: (i+1) * 16]), scores[i])
+				for i in range(count)
+			)
+			outfile.write(b"%b\t%d\t%b\n" % (rep_hex, count, pairs))
 
 
 def representative_pruner(clusters, sim_cutoff):
@@ -411,7 +218,7 @@ def representative_pruner(clusters, sim_cutoff):
 		pruned_clusters[rep] = [seqid
 								for seqid in seqids
 								if seqid[1] < sim_cutoff]
-		# do not exclude cluster representatives
+		# Do not exclude cluster representatives
 		excluded.extend([seqid
 						 for seqid in seqids
 						 if seqid[1] >= sim_cutoff and seqid[0] != rep])

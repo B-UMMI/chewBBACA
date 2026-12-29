@@ -141,7 +141,7 @@ def get_gene_info(contig_id, genome_id, protid, genes):
 	for gene in genes:
 		sequence = gene.sequence()
 		confidence = round(gene.confidence(), 2)
-		sequence_hash = im.hash_sequence(sequence)
+		sequence_hash = im.hash_sequence(sequence.encode())[0]
 		# Store CDS IDs used by Pyrodigal
 		# This constructs the CDS IDs that should be assigned by Pyrodigal when ti writes the Gene objects to a file
 		# It is not extracting the IDs from the object
@@ -286,7 +286,7 @@ def predict_genome_genes(input_file, coordinates_outfile, output_directory, gene
 		# Append gene coordinates to process TSV file
 		coordinate_data = []
 		for gene in gene_info:
-			coordinate_data.append(gene[2:]+[gene[0]])
+			coordinate_data.append(gene[2:]+[gene[0].hex()])
 		coordinate_outlines = ["\t".join(l) for l in coordinate_data]
 		fo.write_lines(coordinate_outlines, coordinates_outfile, write_mode="a")
 

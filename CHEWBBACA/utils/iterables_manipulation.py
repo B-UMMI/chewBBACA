@@ -15,6 +15,7 @@ import re
 import zlib
 import hashlib
 import itertools
+from collections import deque
 
 try:
 	import global_constants as gct
@@ -226,6 +227,13 @@ def split_iterable(iterable, size):
 		chunks.append({k: iterable[k] for k in itertools.islice(it, size)})
 
 	return chunks
+
+
+def lazy_iter_batches(iterable, batch_size):
+	""""""
+	it = iter(iterable)
+	while batch := tuple(itertools.islice(it, batch_size)):
+		yield batch
 
 
 def select_keys(dictionary, size):
@@ -448,17 +456,21 @@ def check_str_multiple(input_string, number):
 	return (len(input_string) % number) == 0
 
 
-def hash_sequence(input_string, hash_type='sha256'):
+def get_hashing_object(hash_type):
+	"""
+	"""
+	hashing_function = getattr(hashlib, hash_type)
+
+	return hashing_function
+
+
+def hash_sequence(sequence, digest_size=16):
 	"""Compute hash of an input string.
 
 	Parameters
 	----------
 	input_string : str
 		Input string to hash.
-	hash_type : str
-		Hash type/function that will be used to compute the
-		hash (any of the hash functions available in the
-		hashlib module).
 
 	Returns
 	-------
@@ -466,13 +478,9 @@ def hash_sequence(input_string, hash_type='sha256'):
 		String representation of the HASH object
 		in hexadecimal digits.
 	"""
-	# get hash function object from hashlib
-	hashing_function = getattr(hashlib, hash_type)
+	digest = hashlib.blake2b(sequence, digest_size=digest_size).digest()
 
-	# default encoding is UTF-8
-	hashed_string = hashing_function(input_string.encode()).hexdigest()
-
-	return hashed_string
+	return [digest, sequence]
 
 
 def string_kmerizer(input_string, k_value, offset=1, position=False):
@@ -509,86 +517,52 @@ def string_kmerizer(input_string, k_value, offset=1, position=False):
 	return kmers
 
 
-def determine_minimizers(input_string, adjacent_kmers, k_value, offset=1,
-						 position=False):
-	"""Determine minimizers for a input string.
+def determine_minimizers(sequence, k, w):
+	""""""
+	# Create bitmask to remove leftmost kmers
+	# For k=5:
+	# Generate 16 bits where five 5-bits are 0 (33554432)
+	# 1 << (5 * 5): 1 00000 00000 00000 00000 00000
+	# Subtract 1 to flip all trailing zeros into 1s
+	# (1 << (5 * 5)) - 1
+	# 1 00000 00000 00000 00000 00000 --> 0 11111 11111 11111 11111 11111
+	# We can then use a bitwise AND to remove leftmost kmers
+	# 01010_01000_10000_00000 & 00000_11111_11111_11111 = 00000_01000_10000_00000
+	mask = (1 << (5 * k)) - 1
+	kmer = 0
+	minimizers = set()
 
-	Determines minimizers for a string based on lexicographical
-	order. Skips windows that cannot have a minimizer based on
-	the minimizer computed in the previous iteration.
+	# Monotonic deque storing (kmer_hash, kmer_int, position) for O(1) window minimum
+	window = deque()
 
-	Parameters
-	----------
-	input_string : str
-		String representing the sequence.
-	adjacent_kmers : int
-		Window size value. Number of adjacent k-mers per group.
-	k_value : int
-		Value of k for the k-mer size.
-	offset : int
-		Value to indicate offset of consecutive k-mers.
-	position : bool
-		If the start position of the k-mers in the sequence
-		should be stored.
+	for i, byte in enumerate(sequence):
+		# Slide 5-bits to add next amino acid
+		# It uses the mask to remove the leftmost amino acid
+		kmer = ((kmer << 5) & mask) | gct.AMINOACID_INT_MAP[byte]
 
-	Returns
-	-------
-	minimizers : list
-		A list with the set of minimizers determined
-		for the input string.
-	"""
-	# break string into k-mers
-	kmers = string_kmerizer(input_string, k_value, offset, position)
+		# Only proceed if the kmer includes a number of amino acids equal to k
+		if i < k -1:
+			continue
 
-	i = 0
-	previous = None
-	sell = False
-	minimizers = []
-	# determine total number of windows
-	last_window = (len(kmers)-adjacent_kmers)
-	while i <= last_window:
-		# get kmers in current window
-		window = kmers[i:i+adjacent_kmers]
-		# pick smallest kmer as minimizer
-		minimizer = [min(window)]
-		# get position in window of smallest minimizer
-		minimizer_idx = window.index(minimizer[0])
-		# sliding window that does not included last minimizer
-		if previous is None:
-			# simply store smallest minimizer
-			minimizers.extend(minimizer)
-		# sliding window includes last minimizer because we
-		# skipped some sliding windows
-		else:
-			# check if minimizer is the same as the one picked
-			# in the last window
-			# Do not store minimizer if it is the same
-			if minimizer[0] != previous:
-				# get kmers smaller than last minimizer
-				skipped = window[1:minimizer_idx]
-				# determine if any of the smaller kmers is
-				# the minimizer of a skipped window
-				minimal = previous
-				for m in skipped:
-					if m < minimal:
-						minimizer.append(m)
-						minimal = m
-				minimizers.extend(minimizer)
+		kmer_pos = i - k + 1
+	
+		#kmer_order = kmer
 
-		# slide by 1 if minimizer has index 0 in window
-		if minimizer_idx == 0:
-			i += 1
-			previous = None
-		# skip sliding windows based on minimizer position
-		else:
-			i += minimizer_idx
-			# if adding minimizer index surpasses last window value we
-			# might miss one last minimizer because it will fail the condition
-			# find a better way to control this condition!
-			if i > last_window and sell is False:
-				i = last_window
-				sell = True
-			previous = minimizer[0]
+		# Remove last kmer from deque if current one is smaller
+		#while window and window[-1][0] >= kmer_order:
+		while window and window[-1][0] >= kmer:
+			window.pop()
+
+		# Append current kmer
+		#window.append((kmer_order, kmer, kmer_pos))
+		window.append((kmer, kmer, kmer_pos))
+
+		# Remove k-mers that have fallen outside the left edge of the window
+		if window[0][2] <= kmer_pos - w:
+			window.popleft()
+
+		if kmer_pos >= w - 1:
+			minimizers.add(window[0][1])
 
 	return minimizers
 

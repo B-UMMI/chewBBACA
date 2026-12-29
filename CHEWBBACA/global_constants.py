@@ -114,9 +114,9 @@ WORD_SIZE_MAX = 5
 WORD_SIZE_DEFAULT = 5
 
 # Number of adjacent k-mers to consider when selecting minimizers
-WINDOW_SIZE_MIN = 5
-WINDOW_SIZE_MAX = 5
-WINDOW_SIZE_DEFAULT = 5
+WINDOW_SIZE_MIN = 9
+WINDOW_SIZE_MAX = 9
+WINDOW_SIZE_DEFAULT = 9
 
 # Minimum decimal proportion of shared distinct minimizers for a sequence to be added to a cluster
 CLUSTERING_SIMILARITY_MIN = 0.20
@@ -181,14 +181,19 @@ MISSING_TSV_BASENAME = "missing_classes.tsv" # TSV file containing information a
 INFERRED_ALLELES_BASENAME = "inferred_alleles.fasta" # FASTA file containing the alleles inferred through allele calling
 INFERRED_ALLELES_TABLE_BASENAME = "inferred_alleles.tsv" # TSV file containing data about the inferred alleles
 PRESENCE_ABSENCE_PROFILES_BASENAME = "presence_absence_profiles.tsv"
-INVALID_CDS_BASENAME = "invalid_cds.txt" # TXT file with the list of invalid CDSs
+INVALID_CDS_BASENAME = "invalid.txt" # TXT file with the list of invalid CDSs
+INVALID_GENOME_COUNTS_BASENAME = "invalid_counts.tsv"
 GENE_PREDICTION_FAILURES_BASENAME = "gene_prediction_failures.tsv"
 ASSEMBLY_STATS_BASENAME = "assembly_stats.tsv"
 GENE_COORDINATES_BASENAME = "gene_coordinates.tsv" # TSV file containing the coordinates of predicted CDSs
 GENE_COORDINATES_EXCLUDED_BASENAME = "gene_coordinates_excluded.tsv" # TSV file containing the list of predicted CDSs that were excluded
+LOCI_MODES_BASENAME = "loci_modes"
+ALLELE_DB_BASENAME = "allele_db"
 SCHEMA_CONFIG_BASENAME = ".schema_config" # Pickle file containing schema config values
 GENE_LIST_BASENAME = ".genes_list" # Pickle file containing the list of genes in a schema
 NS_CONFIG_BASENAME = ".ns_config" # Pickle file added to schemas downloaded to Chewie-NS
+
+INVALID_GENOME_COUNTS_HEADER = ["Genome", "Excluded CDS count"]
 
 # List of valid files for the SubsetResutls and MergeResults modules
 # Includes all standard files created by the AlleleCall module plus the ones created with specific parameters
@@ -241,13 +246,23 @@ HEADERS_POST_JSON = {"Authorization": None,
 # Timeout, in seconds, to wait for user input
 PROMPT_TIMEOUT = 30
 
+# Maximum FASTA file size to load into memory (500MB)
+MAX_IN_MEMORY_BYTES = 500 * 1024 * 1024
+
 # The fantastic four
-NUCLEOTIDES = "AGCT"
+NUCLEOTIDES = b"AGCT"
 # The variants aka Ambiguous characters for DNA and protein sequences
 PROTEIN_AMBIGUOUS_CHARS = ["B", "Z", "X", "J"]
 DNA_AMBIGUOUS_CHARS = ["R", "Y", "S", "W", "K", "M", "B", "D", "H", "V", "N"]
 
-# Allele classes
+AMINOACID_INT_MAP = {a: i for i, a in enumerate(b"ACDEFGHIKLMNPQRSTVWYBXZU*")}
+
+# Translation exceptions
+AMBIGUOUS_CDS = "ambiguous or invalid characters"
+INVALID_CDS_LENGTH = "sequence length is not a multiple of 3"
+SHORT_CDS = "sequence shorter than {0} nucleotides"
+
+# Allele calling classes
 ALLELE_CLASSES = ["EXC", "INF", "PLOT3", "PLOT5", "LOTSC", "NIPH", "NIPHEM", "ALM", "ASM", "PAMA", "LNF"]
 # PLNF class for modes {1,2,3}
 PROBABLE_LNF = "PLNF"
@@ -272,6 +287,8 @@ BLAST_TASK_THRESHOLD = {"blastn": 50, "blastp": 30}
 
 # BLAST default outfmt
 BLAST_DEFAULT_OUTFMT = "6 qseqid qstart qend qlen sseqid slen score"
+
+DIAMOND_DEFAULT_OUTFMT = ["6", "qseqid", "qlen", "sseqid", "slen", "qcovhsp", "score"]
 
 # Define sequence identifier prefix to avoid issues where makeblastdb modifies the IDs
 # of the sequences when creating the database (e.g. when IDs are interpreted as PDB chain IDs)

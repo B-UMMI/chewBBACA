@@ -561,12 +561,12 @@ def input_timeout(prompt, timeout=30):
 
 def is_file(file_path):
 	"""Check if a file exists."""
-	return os.path.isfile(file_path), file_path
+	return os.path.isfile(file_path)
 
 
 def is_directory(file_path):
 	"""Check if a directory exists."""
-	return os.path.isdir(file_path), file_path
+	return os.path.isdir(file_path)
 
 
 def exists(file_path):

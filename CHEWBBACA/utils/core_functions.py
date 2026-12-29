@@ -12,6 +12,20 @@ Code documentation
 
 
 import os
+import sys
+import math
+import struct
+import hashlib
+import sqlite3
+import binascii
+from array import array
+from functools import partial
+from collections import Counter
+from multiprocessing import Pool
+
+from tqdm import tqdm
+from Bio import SeqIO
+from pyroaring import BitMap
 
 try:
 	import global_constants as gct
@@ -31,6 +45,11 @@ except ModuleNotFoundError:
 								 sequence_manipulation as sm,
 								 iterables_manipulation as im,
 								 multiprocessing_operations as mo)
+
+
+_worker_idx = None
+_sql_conn = None
+_sql_cur = None
 
 
 def write_gene_list(schema_dir):
@@ -77,10 +96,9 @@ def write_schema_config(config, chewie_version, output_directory):
 
 	Returns
 	-------
-	A list with two elements. A boolean value that
-	is True if the file with the parameters values was
-	created and False otherwise. The second element
-	is the path to the created file.
+	A list with two elements. A boolean value that is True if 
+	the file with the parameters values was created and False 
+	otherwise. The second element is the path to the created file.
 	"""
 	params = {}
 	params[gct.SCHEMA_CONFIG_BLAST_SCORE_RATIO_ARGNAME] = [config.blast_score_ratio]
@@ -93,7 +111,7 @@ def write_schema_config(config, chewie_version, output_directory):
 	params[gct.SCHEMA_CONFIG_CLUSTERING_SIMILARITY_ARGNAME] = [config.validated_clustering_options.clustering_similarity]
 	params[gct.SCHEMA_CONFIG_CLUSTERING_REPRESENTATIVEFILTER_ARGNAME] = [config.validated_clustering_options.representative_filter]
 	params[gct.SCHEMA_CONFIG_CLUSTERING_INTRAFILTER_ARGNAME] = [config.validated_clustering_options.intra_filter]
-	if config.gene_predictor == 'pyrodigal':
+	if config.gene_predictor == "pyrodigal":
 		if config.validated_gene_prediction_options.pyrodigal_training_file is not None:
 			# Determine PTF checksum
 			ptf_hash = fo.hash_file(config.validated_gene_prediction_options.pyrodigal_training_file, 'blake2b')
@@ -107,595 +125,1051 @@ def write_schema_config(config, chewie_version, output_directory):
 	return [os.path.isfile(config_file), config_file]
 
 
-def merge_get_seqids(dedup_files):
-	"""Select distinct sequences based on sequence deduplication results.
+def chunk_thy_fasta(input_fasta, num_chunks):
+	""""""
+	# Get file size to determine chunk size
+	file_size = os.path.getsize(input_fasta)
+	# Do not proceed if file is empty
+	if file_size == 0:
+		return []
 
-	Parameters
-	----------
-	dedup_files : list
-		List with the paths to the files with the results
-		from sequence deduplication.
+	# Floor division to get int
+	chunk_size = max(1, file_size // num_chunks)
 
-	Return
-	------
-	total_duplicated : dict
-		Total number of times a sequence was duplicated.
-	representative_seqids : list
-		List with the sequence identifiers of the
-		representative sequences.
-	"""
-	duplicated_count = 0
-	representative_seqids = []
-	representative_hashes = set()
-	for file in dedup_files:
-		results = fo.pickle_loader(file)
-		for hashid, ids in results.items():
-			if hashid not in representative_hashes:
-				# Add hash to the set to register distinct sequences processed
-				representative_hashes.add(hashid)
-				# Add representative seqid
-				representative_seqids.append(ids[0])
-				# Count number of times sequence is duplicated
-				duplicated_count += len(ids) - 2 # Do not count rep seqid and rep genome ID
+	# Store start byte for each chunk
+	split_points = [0]
+
+	with open(input_fasta, "rb") as infile:
+		for i in range(1, num_chunks):
+			# Get target start byte
+			target = i * chunk_size
+			# Stop if start byte exceeds file size
+			if target >= file_size:
+				break
+
+			# Advance to chunk start byte
+			infile.seek(target)
+			if target > 0:
+				# Get byte char right before target byte
+				infile.seek(target - 1)
+				# Read byte before target
+				# If it is not a newline, the target landed mid-line
+				if infile.read(1) != b"\n": # This advances the file cursor back to target
+					# Read the line to move the file cursor to the start of the next line
+					infile.readline()
+
+			# Find the first line starting with ">"
+			while True:
+				# Store target byte position
+				pos = infile.tell()
+				line = infile.readline()
+				# File ended
+				if not line:
+					break
+				if line.startswith(b">"):
+					if pos > split_points[-1]:
+						split_points.append(pos)
+					break
+
+	# Append file size to add it as last end byte
+	split_points.append(file_size)
+
+	# Return chunk start and end bytes
+	return [(split_points[i], split_points[i+1]) for i in range(len(split_points)-1)]
+
+
+def apply_function_to_chunk(chunk_args):
+	""""""
+	fasta_path, chunk_pos, function, function_args = chunk_args
+	start_byte, end_byte = chunk_pos
+	results = []
+	with open(fasta_path, "rb", buffering=1024 * 1024) as infile:
+		infile.seek(start_byte)
+		header = None
+		seq_chunks = []
+
+		while True:
+			pos = infile.tell()
+			line = infile.readline()
+			# Exit if it was the last line
+			if not line:
+				break
+
+			# 
+			if line.startswith(b">"):
+				# Reached new record
+				# Need to translate previous record
+				if header is not None:
+					sequence = b"".join(seq_chunks)
+					current_results = function(sequence, *function_args)
+					results.append([header, current_results])
+
+					# Reset header and seq_chunks
+					header = None
+					seq_chunks = []
+
+				# Stop after writing previous record if target matches end byte
+				if pos >= end_byte:
+					break
+
+				header = line[1:].rstrip(b"\r\n")
 			else:
-				duplicated_count += len(ids) - 1 # Do not count rep seqid
+				# Append sequence line if header has been read
+				if header is not None:
+					seq_chunks.append(line.rstrip(b"\r\n"))
 
-	return representative_seqids, duplicated_count
+		# Write last translated record that has no ">" after
+		if header is not None:
+			sequence = b"".join(seq_chunks)
+			current_results = function(sequence, *function_args)
+			results.append([header, current_results])
 
-
-def merge_dna_dedup(dedup_files):
-	"""Select distinct DNA sequences based on sequence deduplication results.
-
-	Parameters
-	----------
-	dedup_files : list
-		List with the paths to the files with the results
-		from sequence deduplication.
-	ids_map : dict
-		List with two dictionaries mapping input
-		identifiers to integer identifiers and vice
-		versa.
-
-	Return
-	------
-	merged_results : dict
-		Dictionary with distinct sequence hashes as keys
-		and lists with the protid and input integer identifier
-		of the sequence chosen as representative followed by the
-		list of other inputs that contain the sequence
-		(e.g. 02bf9c4f695ce7...: [3567, 1, 2, 3, 10] ).
-		The lists are encoded with polyline encoding.
-	total_duplicated : dict
-		Total number of times a sequence was duplicated.
-	representative_seqids : list
-		List with the sequence identifiers of the
-		representative sequences.
-	"""
-	duplicated_count = 0
-	representative_seqids = []
-	representative_hashes = {}
-	for file in dedup_files:
-		results = fo.pickle_loader(file)
-		for hashid, ids in results.items():
-			if hashid not in representative_hashes:
-				representative_seqids.append(ids[0])
-				updated_ids = ids[1:]
-				duplicated_count += len(ids) - 2
-				representative_hashes[hashid] = [ids[0], im.polyline_encoding(updated_ids)]
-			else:
-				# Results have SHA256 hash as keys and list with representative seqid and encoded list of genome IDs
-				genome_ids = im.polyline_decoding(representative_hashes[hashid][1])
-				# Add IDs from new entry to stored list
-				updated_ids = genome_ids + ids[1:]
-				duplicated_count += len(ids) - 1
-				representative_hashes[hashid] = [representative_hashes[hashid][0], im.polyline_encoding(updated_ids)]
-
-	return [representative_hashes, representative_seqids, duplicated_count]
+	return results
 
 
-def merge_protein_dedup(dedup_files, ids_map):
-	"""Select distinct proteins based on sequence deduplication results.
+def hash_genes(args):
+	""""""
+	genome_id, fasta_path = args
+	records = fao.sequence_generator(fasta_path)
+	hashed_records = []
+	for rec in records:
+		# Store seq_id as bytes to reduce memmory usage
+		# From 49 + N bytes for a string to 33 + N for bytes
+		seq_id = (rec.id).encode()
+		sequence = str(rec.seq)
+		# Store 16 bytes digest instead of hexdigest to reduce memory usage
+		# For a 16 bytes BLAKE2b, from 81 bytes for a hexdigest to 49 bytes for a digest
+		# It is also faster to compute and lookup
+		blake2b_digest = hashlib.blake2b(sequence.encode(), digest_size=16).digest()
+		hashed_records.append((blake2b_digest, seq_id, genome_id, sequence))
 
-	Parameters
-	----------
-	dedup_files : list
-		List with the paths to the files with the results
-		from sequence deduplication.
-	ids_map : dict
-		List with two dictionaries mapping input
-		identifiers to integer identifiers and vice
-		versa.
-
-	Return
-	------
-	merged_results : dict
-		Dictionary with distinct sequence hashes as keys
-		and lists with protid and input integer identifiers
-		pairs. The lists are encoded with polyline encoding.
-	total_duplicated : dict
-		Total number of times a sequence was duplicated.
-	representative_seqids : list
-		List with the sequence identifiers of the
-		representative sequences.
-	"""
-	merged_results = {}
-	total_duplicated = 0
-	representative_seqids = []
-	for file in dedup_files:
-		results = fo.pickle_loader(file)
-		# Sequence hash and list with protid:inputID pairs
-		for hashid, ids in results.items():
-			if hashid in merged_results:
-				stored_ids = merged_results[hashid]
-				genome_ids = im.polyline_decoding(stored_ids[1])
-				# Get input integer identifiers
-				updated_ids = genome_ids + ids[1:]
-				total_duplicated += len(ids[1:])
-				merged_results[hashid] = [stored_ids[0], im.polyline_encoding(updated_ids)]
-			
-			
-			
-			
-			
-			
-			stored_ids = merged_results.get(hashid, [])
-			new_ids = ids
-			# Already have a representative seqid
-			if len(stored_ids) > 0:
-				stored_ids = im.polyline_decoding(stored_ids)
-				total_duplicated += (len(ids)/2)
-			else:
-				rep_seqid = '{0}_{1}'.format(ids_map[1][ids[1]], ids[0])
-				representative_seqids.append(rep_seqid)
-				total_duplicated += (len(ids)/2) - 1
-
-			merged_results[hashid] = im.polyline_encoding(stored_ids+new_ids)
-
-	return [merged_results, total_duplicated, representative_seqids]
+	return hashed_records
 
 
-def exclude_duplicates(fasta_files, temp_directory, cpu_cores, ids_map, protein=False, only_representatives=False):
-	"""Identify duplicated sequences and select distinct set of sequences.
+def deduplicate_predicted_genes(input_fastas, output_fasta, workers):
+	""""""
+	distinct_seqs = {}
+	duplicates_per_input = {}
+	deduplication_inputs = list(enumerate(input_fastas))
 
-	Parameters
-	----------
-	fasta_files : list
-		List with paths to FASTA files.
-	temp_directory : str
-		Path to the directory where new files will be
-		created.
-	cpu_cores : int
-		Number of deduplication processes to run in
-		parallel.
-	ids_map : list
-		List with two dictionaries mapping input
-		identifiers to integer identifiers and vice
-		versa.
-	protein : bool
-		If sequences to deduplicate are proteins.
-	only_seqids : bool
-		Return only the list of distinct seqids.
-		Do not return the hash table with encoded results.
+	# Use buffering to avoid calling write each time
+	# This way it caches data and writes only when cached data reaches 1MB
+	with (open(output_fasta, "w", buffering=1024 * 1024) as outfile, Pool(processes=workers) as pool):
+		# Hash predicted CDSs per input genome
+		for records in tqdm(pool.imap(hash_genes, deduplication_inputs, chunksize=10), total=len(deduplication_inputs), desc="Processing"):
+			for digest, seq_id, genome_id, seq in records:
+				entry = distinct_seqs.get(digest)
+				# Current sequence has not been processed before
+				if entry is None:
+					# Write distinct record to FASTA file
+					# Include hexdigest in header to link FASTA to in-memory BLAKE2b hashes
+					hexdigest = digest.hex()
+					formatted_record = f">{hexdigest}\n{seq}\n"
+					outfile.write(formatted_record)
+					# Create BitMap object to store genome IDs efficiently
+					# Genome IDs are sorted, but it should not be necessary to have them sorted
+					distinct_seqs[digest] = (seq_id, BitMap([genome_id]))
+				else:
+					# Sequence has been processed before
+					# Simply add the genome ID to the BitMap object
+					if genome_id not in distinct_seqs[digest][1]:
+						distinct_seqs[digest][1].add(genome_id)
+					# A sequence may be identified multiple times in a single genome
+					# Since BitMap cannot store the same genome ID multiple times, we need a second data structure to store data about repeated sequences per genome
+					else:
+						if (digest, genome_id) not in duplicates_per_input:
+							duplicates_per_input[(digest, genome_id)] = 2
+						else:
+							duplicates_per_input[(digest, genome_id)] += 1
 
-	Returns
-	-------
-	A list with the following elements:
-		distinct_seqids : list
-			List with the sequence identifiers of distinct
-			sequences.
-		distinct_seqs : str
-			Path to the FASTA file with distinct sequences.
-	"""
-	# Define output files paths
-	output_files = [fo.join_paths(temp_directory, [f"distinct_{str(i+1)}.fasta"])
-					for i, file in enumerate(fasta_files)]
-	# Create input lists to pass to multiprocessing
-	dedup_inputs = im.aggregate_iterables([fasta_files, output_files])
-	dedup_inputs = im.multiprocessing_inputs(dedup_inputs, [ids_map[0]], sm.determine_distinct_updated)
-	# Determine set of distinct sequences per file
-	dedup_results = mo.map_async_parallelizer(dedup_inputs, mo.function_helper, cpu_cores)
-
-	if only_representatives is True:
-		merge_results = merge_get_seqids(dedup_results)
-	else:
-		if protein is False:
-			merge_results = merge_dna_dedup(dedup_results, ids_map)  
-		else:
-
-############### I can probably only return the rep seqids of the distinct translated DNA sequences that coded for each distinct protein
-
-			merge_results = merge_protein_dedup(dedup_results, ids_map)
-
-	hash_table, duplicated_count, representative_seqids = merge_results
-
-	if hash_table is not None:
-		hash_table_file = fo.join_paths(temp_directory, ["distinct.hashtable"])
-		fo.pickle_dumper(hash_table, hash_table_file)
-
-	# Concatenate Fasta files from parallel processes
-	dedup_outfiles = [files[1] for files in dedup_inputs]
-	merge_fasta = fo.join_paths(temp_directory, ["concat.fasta"])
-	merge_fasta = fo.concatenate_files(dedup_outfiles, merge_fasta)
-
-	# Create index for concatenated Fasta and get representative sequences
-	merge_fasta_index = fao.index_fasta(merge_fasta)
-	representative_fasta = fo.join_paths(temp_directory, ["distinct.fasta"])
-	fao.get_sequences_by_id(merge_fasta_index, representative_seqids, representative_fasta, 50000)
-
-	# Remove intermediate files
-	fo.remove_files(dedup_outfiles+dedup_results+[merge_fasta])
-
-	return [hash_table, representative_seqids, representative_fasta, duplicated_count]
+	return distinct_seqs, duplicates_per_input
 
 
-def exclude_small(fasta_file, minimum_length, variation=0):
-	"""Identify sequences smaller that a specified length value.
+def get_seqs(seqids):
+	""""""
+	records = set()
+	for s in seqids:
+		records.add(_worker_idx.get_raw(s.hex()))
 
-	Parameters
-	----------
-	fasta_file : str
-		Path to a FASTA file.
-	minimum_length : int
-		Sequences with a length value below this value are
-		considered small.
-	variation : float
-		Accept sequences with length variation of up to
-		minus (`minimum_length`*`variation`).
-
-	Returns
-	-------
-	small_seqids : list
-		List with the sequence identifiers of small
-		sequences.
-	ss_lines : list
-		List with one string per small sequence. Each string
-		represents an exception message for a sequence that
-		is small.
-	"""
-	# determine small sequences and keep their seqids
-	small_seqids = sm.determine_small(fasta_file, minimum_length, variation)
-
-	ss_lines = ['{0}: smaller than {1} chars'.format(seqid, minimum_length)
-				for seqid in small_seqids]
-
-	return [small_seqids, ss_lines]
+	return records
 
 
-def translate_sequences(sequence_ids, sequences_file, temp_directory, translation_table, minimum_length, cpu_cores):
-	"""Translate DNA sequences.
-
-	Returns information about sequences that are untranslatable
-	and saves translatable DNA sequences and proteins to FASTA files.
-
-	Parameters
-	----------
-	sequence_ids : list
-		List with the identifiers of the sequences that
-		should be translated.
-	sequences_file : str
-		Path to the FASTA file with the DNA sequences.
-	temp_directory : str
-		Path to the directory where new files will be
-		created.
-	translation_table : int
-		Genetic code used to translate coding sequences.
-	minimum_length : int
-		Sequences with a length value below this value are
-		considered small and are excluded.
-	cpu_cores : int
-		Number of translation processes to run in
-		parallel.
-
-	Returns
-	-------
-	A list with the following elements:
-		dna_file : str
-			Path to the FASTA with all DNA sequences
-			that could be translated.
-		protein_file : str
-			Path to the FASTA file with the translated
-			sequences.
-		untrans_seqids : list
-			List with the identifiers of the sequences
-			that could not be translated.
-		untrans_lines : list
-			List with one string per untranslatable
-			sequence. Each string has a sequence
-			identifier and a small description that
-			indicates why the sequence could not be
-			translated.
-	"""
-	# Divide inputs into sublists
-	translation_inputs = im.divide_list_into_n_chunks(sequence_ids, cpu_cores)
-
-	# Create paths to files with protein sequences
-	protein_template = fo.join_paths(temp_directory, ['translated_{0}.fasta'])
-	protein_files = [protein_template.format(i+1) for i in range(len(translation_inputs))]
-
-	# Add common args to sublists
-	common_args = [sequences_file, translation_table, minimum_length]
-	translation_inputs = im.aggregate_iterables([translation_inputs,
-												 protein_files])
-	translation_inputs = im.multiprocessing_inputs(translation_inputs,
-												   common_args,
-												   sm.translate_coding_sequences)
-
-	# Translate sequences
-	translation_results = mo.map_async_parallelizer(translation_inputs,
-													mo.function_helper,
-													cpu_cores)
-
-	# Concatenate files
-	protein_file = fo.join_paths(temp_directory, ['translated.fasta'])
-	protein_file = fo.concatenate_files(protein_files, protein_file)
-	fo.remove_files(protein_files)
-
-	# Determine sequences that could not be translated
-	untrans_lines = []
-	untrans_seqids = []
-	for res in translation_results:
-		if len(res[0]) > 0:
-			untrans_lines.extend([f'{r[0]}: {r[1]}' for r in res[0]])
-			untrans_seqids.extend([r[0] for r in res[0]])
-
-	return [protein_file, untrans_seqids, untrans_lines]
+def subset_fasta(fasta_index, output_fasta, seqids, workers):
+	""""""
+	progress_steps = math.ceil(len(seqids)/5000)
+	with open(output_fasta, "wb", buffering=4 * 1024 * 1024) as outfile, Pool(processes=workers, initializer=init_fasta_index_worker, initargs=(fasta_index,)) as pool:
+		for results in tqdm(pool.imap(get_seqs, im.lazy_iter_batches(seqids, 5000), chunksize=1), total=progress_steps, desc="Subsetting FASTA file"):
+			outfile.write(b"".join(results))
 
 
-def cluster_sequences(sequences, word_size, window_size, clustering_sim,
-					  representatives, grow_clusters, kmer_offset,
-					  seq_num_cluster, temp_directory, cpu_cores,
-					  divide, position):
-	"""Cluster sequences based on the proportion of shared minimizers.
+def translate_fasta(input_fasta, output_fasta, translation_table, minimum_length, workers, chunks_per_worker):
+	""""""
+	# Divide FASTA into chunks by determining start and end bytes
+	# Use more chunks than workers to avoid having huge chunks when input FASTA is huge
+	chunks = chunk_thy_fasta(input_fasta, num_chunks=workers * chunks_per_worker)
+	# Create inputs for multiprocessing
+	translation_inputs = [(input_fasta, c, sm.translate_dna, [translation_table, minimum_length]) for c in chunks]
 
-	Parameters
-	----------
-	sequences : dict
-		Dictionary with sequence identifiers as keys and
-		sequences as values.
-	word_size : int
-		Value k for the k-mer size.
-	window_size : int
-		Value for the window size/number of consecutive
-		k-mers per window.
-	clustering_sim : float
-		Similarity threshold to add a sequence to
-		a cluster.
-	representatives : dict
-		Dictionary with k-mers as keys and a list with
-		identifiers of sequences that contain that k-mer
-		as values.
-	grow_clusters : bool
-		If it is allowed to create new clusters.
-	kmer_offset : int
-		Value to indicate offset of consecutive kmers.
-	seq_num_cluster : int
-		Maximum number of clusters that a sequence can be
-		added to.
-	temp_directory : str
-		Path to the directory where the clustering results
-		will be saved to.
-	cpu_cores : int
-		Number of clustering processes to run in parallel.
-	divide : int
-		Create smaller groups of sequences that can
-		be processed in parallel.
-	position : bool
-		True if the start position for each k-mer should be saved.
-		False otherwise.
+	total_trecords = 0
+	total_irecords = 0
+	invalid_records = {}
+	with open(output_fasta, "wb", buffering=4 * 1024 * 1024) as outfile, Pool(processes=workers) as pool:
+		# This returns the results of the function applied to each sequence in the FASTA file
+		for chunk_results in tqdm(pool.imap(apply_function_to_chunk, translation_inputs), total=len(translation_inputs), desc="Translating distinct CDSs"):
+			out_records = []
+			for cr in chunk_results:
+				seq_id, result = cr
+				if isinstance(result, list):
+					# Cannot use f-strings with bytes objects
+					out_records.append(b">" + seq_id + b"\n" + result[0] + b"\n")
+					total_trecords += 1
+				# If returned value is a string, translation failed
+				elif isinstance(result, str):
+					invalid_records.setdefault(result, []).append(seq_id)
+					total_irecords += 1
 
-	Returns
-	-------
-	clusters : dict
-		Dictionary with representative sequence identifiers
-		as keys and lists of tuples as values. Each tuple
-		contains a sequence identifier of a clustered
-		sequence, the proportion of shared kmers with the
-		representative and the length of the clustered
-		sequence.
-	"""
-	# Sort sequences by length
-	sorted_seqs = {k: v for k, v in im.sort_iterable(sequences.items(),
-													 sort_key=lambda x: len(x[1]),
-													 reverse=True)}
+			outfile.write(b"".join(out_records))
 
-	if divide is not None:
-		# Divide input sequences into smaller groups
-		cluster_inputs = im.split_iterable(sorted_seqs, divide)
-	else:
-		cluster_inputs = [sorted_seqs]
+	return invalid_records, total_trecords, total_irecords
 
-	common_args = [word_size, window_size, clustering_sim,
-				   representatives, grow_clusters, kmer_offset,
-				   position, seq_num_cluster,
-				   sc.clusterer]
-	cluster_inputs = [[c, *common_args] for c in cluster_inputs]
 
-	# Cluster proteins
-	clustering_results = mo.map_async_parallelizer(cluster_inputs,
-												   mo.function_helper,
-												   cpu_cores)
+def deduplicate_proteins(input_fasta, output_fasta, digest_size, workers, chunks_per_worker):
+	""""""
+	# Divide FASTA into chunks by determining start and end bytes
+	chunks = chunk_thy_fasta(input_fasta, num_chunks=workers * chunks_per_worker)
+	# Create inputs for multiprocessing
+	deduplication_inputs = [(input_fasta, c, im.hash_sequence, [digest_size]) for c in chunks]
 
-	# Merge clusters
-	clusters = [d[0] for d in clustering_results]
-	clusters = im.merge_dictionaries(clusters)
-	rep_sequences = [d[1] for d in clustering_results]
-	rep_sequences = im.merge_dictionaries(rep_sequences)
+	distinct_seqs = {}
+	with (open(output_fasta, "w", buffering=1024 + 1024) as outfile, Pool(processes=workers) as pool):
+		for chunk_results in tqdm(pool.imap(apply_function_to_chunk, deduplication_inputs), total=len(deduplication_inputs), desc="Deduplicating proteins"):
+			for cr in chunk_results:
+				seq_id = cr[0]
+				digest, sequence = cr[1]
+				buf = distinct_seqs.get(digest)
+				if buf is None:
+					hexdigest = digest.hex()
+					formatted_record = f">{hexdigest}\n{sequence.decode()}\n"
+					outfile.write(formatted_record)
+					distinct_seqs[digest] = bytearray(seq_id)
+				else:
+					buf.extend(seq_id)
 
-	# Perform clustering with representatives
-	# This step does not run for AlleleCall as we do
-	# not need to compare schema representatives
-	# It runs for CreateSchema because the representatives
-	# from each cluster group were not compared
-	# No need to run this step if input sequences were not divided into smaller groups
-	# AlleleCall does not select new representatives, so this does not run
+	return distinct_seqs
 
-######### Is this truly necessary for CreateSchema? The sequences were compared in the previous step?
-######### Carefully check this step.
 
-	if len(cluster_inputs) > 1 and len(rep_sequences) > 0:
-		# Cluster representatives
-		rep_clusters = sc.clusterer(rep_sequences, word_size,
-									window_size, clustering_sim,
-									representatives, grow_clusters,
-									kmer_offset, position,
-									seq_num_cluster)
+def sort_fasta_in_memory(input_fasta, output_fasta, descending=True):
+	""""""
+	with open(input_fasta, "rb") as infile:
+		data = infile.read()
 
-		merged_clusters = {}
-		for k, v in rep_clusters[0].items():
-			# Merge clusters whose representatives are similar
-			for n in v:
-				# Representatives from other clusters are added with
-				# similarity score against new representative
-				# Clustered sequences from other clusters are added
-				# with similarity score against their representative
-				add_seqids = [n] + [s for s in clusters[n[0]] if s[0] != n[0]]
-				merged_clusters.setdefault(k, []).extend(add_seqids)
+	# Removes ">" from the start of all records except the first one
+	# Also removes "\n" from the end of all records except the last one
+	raw_records = data.split(b"\n>")
 
-		clusters = merged_clusters
+	records = []
+	for i, rec in enumerate(raw_records):
+		# Add ">" to the start of all records except the first one
+		full_rec = rec if i == 0 else b">" + rec
+	
+		# Separate header from sequence at the first new line to support multi-line FASTA files
+		_, _, seq_part = full_rec.partition(b"\n")
 
-	# Sort clusters
-	clusters = {k: v for k, v in im.sort_iterable(clusters.items())}
+		seq_len = len(seq_part) - seq_part.count(b"\n") - seq_part.count(b"\r")
+		records.append((seq_len, full_rec))
 
-	# Write file with clustering results
-	clusters_out = os.path.join(temp_directory, 'clusters.txt')
-	sc.write_clusters(clusters, clusters_out)
+	records.sort(key=lambda r: r[0], reverse=descending)
+	# Add "\n" to the end of all records except the last one (before sorting)
+	formatted_records = [rec if rec.endswith(b"\n") else rec + b"\n" for _, rec in records]
+
+	with open(output_fasta, "wb") as outfile:
+		outfile.write(b"".join(formatted_records))
+
+
+def sort_fasta_byte_offset(input_fasta, output_fasta, descending=True):
+	""""""
+	# Store values into efficient array object for unsigned integers
+	lengths = array("Q")
+	starts = array("Q")
+	byte_spans = array("Q")
+
+	with open(input_fasta, "rb", buffering=4 * 1024 * 1024) as infile:
+		rec_start = None
+		seq_len = 0
+
+		while True:
+			pos = infile.tell()
+			line = infile.readline()
+			# Reached EOF, store record data
+			if not line:
+				if rec_start is not None:
+					lengths.append(seq_len)
+					starts.append(rec_start)
+					byte_spans.append(pos - rec_start)
+				break
+
+			# Reached new record
+			if line.startswith(b">"):
+				# Store data for previous record
+				# Do not use just "if rec_start:" because a value of 0 evaluates to 
+				# False and it doesn't store the data for the first record in the file
+				if rec_start is not None:
+					lengths.append(seq_len)
+					starts.append(rec_start)
+					byte_spans.append(pos - rec_start)
+				# Reset values for new record
+				rec_start = pos
+				seq_len = 0
+			# Read next sequence line for the current record
+			elif rec_start is not None:
+				seq_len += len(line.strip(b"\r\n"))
+
+	# Sort list of indices by sequence length
+	# Calling __getitem__ is faster than using a lambda function with lengths[i]
+	sorted_indices = sorted(
+		range(len(lengths)), # Create list of ordered integer indices
+		key=lengths.__getitem__, # Sort it by getting the value corresponding to each index
+		reverse=descending
+	)
+
+	# Seek sorted records based on their start byte and retrieve the complete record based on span
+	with open(input_fasta, "rb", buffering=4 * 1024 * 1024) as infile, open(output_fasta, "wb", buffering=4 * 1024 * 1024) as outfile:
+		for idx in sorted_indices:
+			# Seek the records' start byte
+			infile.seek(starts[idx])
+			# Read and write from the start byte plus the record bytes span
+			outfile.write(infile.read(byte_spans[idx]))
+
+
+def cluster_proteins(input_fasta, kmer_size, window_size, clustering_threshold, representatives, grow, max_clusters, workers, chunks_per_worker):
+	""""""
+	# Divide FASTA into chunks by determining start and end bytes
+	chunks = chunk_thy_fasta(input_fasta, num_chunks=workers * chunks_per_worker)
+	# Create inputs for multiprocessing
+	clustering_inputs = [(input_fasta, c, im.determine_minimizers, [kmer_size, window_size]) for c in chunks]
+
+	# Use raw 16-byte hashes as cluster keys
+	clusters = {}
+	with Pool(processes=workers) as pool:
+		for chunk_results in tqdm(pool.imap(apply_function_to_chunk, clustering_inputs), total=len(clustering_inputs), desc="Clustering proteins"):
+			# For each (seqid, minimizers)
+			for seqid, minimizers in chunk_results:
+				raw_seqid_hash = binascii.unhexlify(seqid)
+				# Use the distinct minimizers (as in v354)
+				distinct_minimizers = set(minimizers)
+				# Determine if current sequence is similar to any representative
+				selected_reps = sc.select_representatives(distinct_minimizers, representatives, clustering_threshold)
+				# Determine the number of representatives to consider based on the number of...
+				top = min(len(selected_reps), max_clusters)
+
+				if len(selected_reps) > 0:
+					for i in range(top):
+						repid, score = selected_reps[i]
+						buff = clusters.get(repid)
+						if not buff:
+							# Store  raw 16-byte hashes of clustered sequences in a bytearray and score in array
+							clusters[repid] = (bytearray(), array("f"))
+						# Extend bytearray
+						clusters[repid][0].extend(raw_seqid_hash) # Append 16 raw bytes
+						# Add float to array
+						clusters[repid][1].append(score) # Append 1 float32 (4 bytes)
+				else:
+					if grow:
+						for m in distinct_minimizers:
+							representatives.setdefault(m, []).append(raw_seqid_hash)
+
+						# Add current sequence as representative of a new cluster
+						# It's implicit that it belongs to its own cluster, so any operations over the cluters need to take that into account
+						clusters[raw_seqid_hash] = None
 
 	return clusters
 
 
-def cluster_representative_filter(clusters, representative_filter,
-								  output_directory):
-	"""Exclude sequences highly similar to cluster representatives.
+## Read cluster members
+# members_ba, scores_arr = clusters[rep_raw]
+# for i in range(len(scores_arr)):
+#     member_digest = bytes(members_ba[i * 16 : (i + 1) * 16])
+#     score = scores_arr[i]
 
-	After removing highly similar sequences, excludes clusters
-	that are singletons (only contain the representative).
+
+def repfilter(cluster, threshold):
+	""""""
+	repid, members = cluster
+	if members is None:
+		return repid, None
+
+	seqids, scores = members
+	mv = memoryview(seqids)
+	passing_seqids = bytearray()
+	passing_scores = array("f")
+
+	for i, score in enumerate(scores):
+		if score < threshold:
+			offset = i * 16
+			passing_seqids.extend(mv[offset : offset + 16])
+			passing_scores.append(score)
+
+	if not passing_scores:
+		return repid, None
+
+	return repid, (passing_seqids, passing_scores)
+
+
+def apply_repfilter(clusters, repfilter_threshold, workers):
+	""""""
+	function_to_apply = partial(repfilter, threshold=repfilter_threshold)
+	filtered_clusters = {}
+	with Pool(processes=workers) as pool:
+		for result in tqdm(pool.imap(function_to_apply, clusters.items(), chunksize=1000), total=len(clusters), desc="Applying repfilter"):
+			filtered_clusters[result[0]] = result[1]
+
+	return filtered_clusters
+
+
+def init_fasta_index_worker(index_path):
+	""""""
+	global _worker_idx
+	_worker_idx = fao.fasta_index_handle(index_path)
+
+
+def intrafilter(cluster, kmer_size, window_size, threshold):
+	""""""
+	repid, members = cluster
+	# Singleton or a single clustered sequence means there's not intracluster compariosn to perform
+	if members is None:
+		return repid, None
+	elif len(members[1]) == 1:
+		return repid, members
+
+	seqids, scores = members
+	passing_seqids = bytearray()
+	passing_scores = array("f")
+
+	# Get protein sequences
+	cluster_prots = {}
+	for i, score in enumerate(scores):
+		current_seqid = bytes(seqids[i * 16: (i + 1) * 16])
+		current_record = _worker_idx.get_raw(current_seqid.hex())
+		header_end = current_record.find(b"\n")
+		sequence = current_record[header_end+1:].replace(b"\n", b"")
+		# Store the sequence, the score and the index
+		cluster_prots[current_seqid] = (sequence, score, i)
+
+	seq_info = {}
+	minimizer_index = {}
+	# Create a kmer index for all clustered sequences except the representative
+	for seqid, info in cluster_prots.items():
+		minimizers = im.determine_minimizers(info[0], kmer_size, window_size)
+		# Add just the distinct minimizers (same as v354)
+		minimizers = set(minimizers)
+		for m in minimizers:
+			minimizer_index.setdefault(m, []).append(seqid)
+		# Store minimizers, sequence size, score, and the index
+		seq_info[seqid] = [minimizers, len(info[0]), info[1], info[2]]
+
+	# Compare all sequences
+	excluded = set()
+	for seqid, info in seq_info.items():
+		# Do not evaluate if sequence has already been excluded
+		if info[3] not in excluded:
+			# Determine the set of sequences it is similar to
+			sims = sc.select_representatives(info[0], minimizer_index, threshold)
+			if len(sims) > 1:
+				# Keep only the seqids of the candidates
+				candidates = [s[0] for s in sims if s[0] != seqid]
+				for cid in candidates:
+					excluded.add(min([(seq_info[cid][1], seq_info[cid][3]), (info[1], info[3])], key=lambda x: x[0])[1])
+
+	passed = set(range(len(scores))) - excluded
+	for i in passed:
+		passing_seqids.extend(seqids[i * 16: (i + 1) * 16])
+		passing_scores.append(scores[i])
+
+	return repid, (passing_seqids, passing_scores)
+
+
+def apply_intrafilter(clusters, protein_idx, kmer_size, window_size, intrafilter_threshold, workers):
+	""""""
+	function_to_apply = partial(intrafilter, kmer_size=kmer_size, window_size=window_size, threshold=intrafilter_threshold)
+	filtered_clusters = {}
+	with Pool(processes=workers, initializer=init_fasta_index_worker, initargs=(protein_idx,)) as pool:
+		for result in tqdm(pool.imap(function_to_apply, clusters.items(), chunksize=1000), total=len(clusters), desc="Applying intrafilter"):
+			filtered_clusters[result[0]] = result[1]
+
+	return filtered_clusters
+
+
+def save_cluster_sequences(clusters, protein_idx_path, output_file):
+	""""""
+	protein_idx = SeqIO.index_db(protein_idx_path)
+	with open(output_file, "wb", buffering=4 * 1024 * 1024) as outfile:
+		for repid, members in clusters.items():
+			hexlified_seqids = [repid.hex()]
+			# Singleton clusters have no members (None)
+			if members:
+				seqids, _ = members
+				# Unpack each 16-byte seqid using struct
+				hexlified_seqids += [seqid.hex() for (seqid,) in struct.iter_unpack("16s", seqids)]
+
+			# Get the raw records, which is easier to write
+			raw_records = [protein_idx.get_raw(seqid) for seqid in hexlified_seqids]
+			outfile.write(b"".join(raw_records))
+
+
+def compute_loci_modes(schema_directory):
+	"""Determine the allele size mode for a set of loci.
 
 	Parameters
 	----------
-	clusters : dict
-		Dictionary with representative sequence identifiers
-		as keys and lists of tuples as values. Each tuple
-		contains a sequence identifier of a clustered
-		sequence, the proportion of shared kmers with the
-		representative and the length of the clustered
-		sequence.
-	representative_filter : float
-		Similarity threshold value. Sequences with
-		equal or greater similarity value with the cluster's
-		representative are excluded from clusters.
-	output_directory : str
-		Path to the directory where the clustering results
-		will be saved to.
+	loci_files : list
+		List with the full paths to loci FASTA files.
+	output_file : str
+		Path to the output file created to store the allele size mode
+		values (created with the Pickle module).
 
 	Returns
 	-------
-	A list with the following elements:
-		pruned_clusters : dict
-			Clusters without the sequences that were highly
-			similar to the cluster's representative and without
-			the clusters that were singletons (only contained
-			the representative).
-		excluded_seqids : list
-			List with the sequence identifiers of the sequences
-			that were excluded from the clusters.
+	loci_modes : str
+		Path to the output file with the allele size mode values (a
+		dictionary with loci identifiers as keys and the allele size
+		mode and the list of allele sizes as values).
 	"""
-	# remove sequences that are very similar to representatives
-	pruning_results = sc.representative_pruner(clusters,
-											   representative_filter)
+	schema_files = fo.listdir(schema_directory, True)
+	loci_files, _ = fo.filter_by_extension(schema_files, [".fasta"])
+	loci_modes = {}
+	for file in loci_files:
+		locus_id = fo.file_basename(file, False)
+		# Determine sequence lengths
+		# Store as array("I") to reduce memory usage for huge schemas
+		allele_sizes = array("I", fao.sequence_lengths(file).values())
+		# This will store multiple values for the mode if the distribution is multimodal
+		loci_modes[locus_id] = [sm.determine_mode(allele_sizes), allele_sizes]
 
-	pruned_clusters, excluded_seqids = pruning_results
-
-	# get identifiers of excluded sequences
-	# determine set because same seqids could be in several clusters
-	excluded_seqids = set([e[0] for e in excluded_seqids])
-
-	# remove excluded seqids from clusters without high representative
-	# similarity
-	pruned_clusters = {k: [e for e in v if e[0] not in excluded_seqids]
-					   for k, v in pruned_clusters.items()}
-
-	# write file with pruning results
-	pruned_out = os.path.join(output_directory, 'clusters.txt')
-	sc.write_clusters(pruned_clusters, pruned_out)
-
-	# identify singletons and exclude those clusters
-	singletons = im.select_keys(pruned_clusters, 0)
-
-	pruned_clusters = im.prune_dictionary(pruned_clusters, singletons)
-
-	# determine number of sequences that still need to be evaluated
-	# +1 to include representative
-	clustered_sequences = sum([len(v)+1 for k, v in pruned_clusters.items()]) + len(singletons)
-
-	# write list of excluded seqids to file
-	excluded_outfile = os.path.join(output_directory, 'excluded.txt')
-	fo.write_lines(excluded_seqids, excluded_outfile)
-
-	return [pruned_clusters, excluded_seqids, singletons, clustered_sequences]
+	output_file = fo.join_paths(schema_directory, [gct.LOCI_MODES_BASENAME])
+	fo.pickle_dumper(loci_modes, output_file)
 
 
-def cluster_intra_filter(clusters, sequences, word_size,
-						 intra_filter, output_directory):
-	"""Exclude sequences that are highly similar to other clustered sequences.
+def hash_alleles(args):
+	"""Create a hash table with allele hashes mapped to allele identifiers.
 
 	Parameters
 	----------
-	clusters : dict
-		Dictionary with representative sequence identifiers
-		as keys and lists of tuples as values. Each tuple
-		contains a sequence identifier of a clustered
-		sequence, the proportion of shared kmers with the
-		representative and the length of the clustered
-		sequence.
-	sequences : dict
-		Dictionary with sequence identifiers as keys and
-		sequences as values.
-	word_size : int
-		Value k for the k-mer size.
-	intra_filter : float
-		Similarity threshold value. Sequences with
-		equal or greater similarity value with other
-		clustered sequences are excluded from clusters.
-	output_directory : str
-		Path to the directory where the clustering results
-		will be saved to.
+	fasta_files : list
+		List with paths to loci FASTA files.
+	output_file : str
+		Path to the output file.
+	translation_table : int
+		Genetic code used to translate the alleles if the hashes should be
+		determined based on the aminoacid sequences. Will use the DNA
+		sequences if this argument is not provided.
 
 	Returns
 	-------
-	A list with the following elements:
-		clusters : dict
-			Clusters without the sequences that were highly
-			similar to other clustered sequences.
-		intra_excluded : list
-			List with the identifiers of the sequences that
-			were excluded.
+	output_file : str
+		Path to the output file (a dictionary with allele hashes as keys
+		and the locus integer index and allele identifier as values is
+		saved with the Pickle module).
 	"""
-	# identify clusters with more than 1 sequence
-	intra_clusters = {k: v for k, v in clusters.items() if len(v) > 1}
+	locus_fasta, locus_index, translation_table = args
+	# Read allele records from FASTA file
+	records = fao.sequence_generator(locus_fasta)
+	# Get allele ID and sequence
+	allele_data = [(int((rec.id).split("_")[-1]), str(rec.seq)) for rec in records]
+	hashed_alleles = [(im.hash_sequence(ad[1].encode())[0], locus_index, ad[0]) for ad in allele_data]
 
-	excluded_seqids, excluded_sims = sc.intra_cluster_sim(intra_clusters,
-														  sequences,
-														  word_size,
-														  intra_filter)
+	# Translate alleles
+	translated_alleles = {}
+	for ad in allele_data:
+		protein = sm.translate_sequence(ad[1], translation_table)
+		protein_hash = im.hash_sequence(protein)[0]
+		if protein_hash in translated_alleles:
+			translated_alleles[protein_hash][1].append(ad[0])
+		else:
+			translated_alleles[protein_hash] = [locus_index, array("I", [ad[0]])]
+	translated_alleles = [(k, v[0], v[1].tobytes()) for k, v in translated_alleles.items()]
 
-	intra_excluded = [v for k, v in excluded_seqids.items()]
-	intra_excluded = im.flatten_list(intra_excluded)
-	# get identifiers of excluded sequences
-	# determine set because same seqids could be in several clusters
-	intra_excluded = set(intra_excluded)
+	return hashed_alleles, translated_alleles, locus_index
 
-	# remove excluded seqids from clusters without high intra-similarity
-	pruned_clusters = {k: [e for e in v if e[0] not in intra_excluded]
-					   for k, v in clusters.items()}
 
-	# write excluded to file
-	intrasim_out = os.path.join(output_directory, 'excluded.txt')
-	sc.write_clusters(excluded_sims, intrasim_out)
-	# write clusters to file
-	intrasim_out = os.path.join(output_directory, 'clusters.txt')
-	sc.write_clusters(pruned_clusters, intrasim_out)
+def build_allele_db(schema_directory, output_directory, translation_table, workers, batch_size=50000):
+	""""""
+	# Create allele db
+	db_path = fo.join_paths(output_directory, [gct.ALLELE_DB_BASENAME])
+	conn = sqlite3.connect(db_path)
+	cur = conn.cursor()
 
-	return [pruned_clusters, intra_excluded]
+	# Apply settings to build db
+	cur.execute("PRAGMA journal_mode = OFF;")
+	cur.execute("PRAGMA synchronous = OFF;")
+	cur.execute("PRAGMA cache_size = -64000;")
+	cur.execute("PRAGMA temp_store = MEMORY;")
+
+	# Create tables to store allele data
+	# DNA sequences
+	cur.execute("""
+		CREATE TABLE IF NOT EXISTS alleles (
+			digest BLOB PRIMARY KEY,
+			locus_id INTEGER NOT NULL,
+			allele_id INTEGER NOT NULL
+		) WITHOUT ROWID;
+	""")
+
+	# Translated alleles
+	# Multiple DNA alleles can code for the same protein
+	# Store an array with the allele IDs that code for each protein
+	cur.execute("""
+		CREATE TABLE IF NOT EXISTS translated_alleles (
+			digest BLOB PRIMARY KEY,
+			locus_id INTEGER NOT NULL,
+			allele_ids BLOB NOT NULL
+		) WITHOUT ROWID;
+	""")
+
+	schema_files = fo.listdir(schema_directory, True)
+	loci_files, _ = fo.filter_by_extension(schema_files, [".fasta"])
+	# Sort paths to loci files and use index and locus ID in the hashtables
+	loci_files.sort()
+
+	allele_batch = []
+	protein_batch = []
+	inputs = [(file, i, translation_table) for i, file in enumerate(loci_files)]
+	cur.execute("BEGIN;")
+	with Pool(processes=workers) as pool:
+		for results in tqdm(pool.imap(hash_alleles, inputs), total=len(inputs), desc="Creating allele db"):
+			allele_batch.extend(results[0])
+			protein_batch.extend(results[1])
+			if len(allele_batch) >= batch_size or results[2] == inputs[-1][1]:
+				cur.executemany(
+					"INSERT OR IGNORE INTO alleles (digest, locus_id, allele_id) VALUES (?, ?, ?)",
+					allele_batch,
+				)
+				allele_batch.clear()
+
+				cur.executemany(
+					"INSERT OR IGNORE INTO translated_alleles (digest, locus_id, allele_ids) VALUES (?, ?, ?)",
+					protein_batch,
+				)
+				protein_batch.clear()
+
+	conn.commit()
+	conn.close()
+
+	return db_path
+
+
+def init_sqlite_worker(db_path):
+	""""""
+	global _sql_conn, _sql_cur
+	# Connect to SQLite3 db
+	_sql_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+	_sql_cur = _sql_conn.cursor()
+	# Set cache size to 16MB
+	_sql_cur.execute("PRAGMA cache_size = -16000;")
+
+
+def process_sqlite_batch_alleles(batch):
+	""""""
+	placeholders = ",".join("?" for _ in batch)
+	sql = f"""
+		SELECT digest, locus_id, allele_id
+		FROM alleles
+		WHERE digest IN ({placeholders})
+	"""
+	return {
+		digest: (locus_id, allele_id)
+		for digest, locus_id, allele_id in _sql_cur.execute(sql, batch)
+	}
+
+
+def process_sqlite_batch_translated_alleles(batch):
+	""""""
+	placeholders = ",".join("?" for _ in batch)
+	sql = f"""
+		SELECT digest, locus_id, allele_ids
+		FROM translated_alleles
+		WHERE digest IN ({placeholders})
+	"""
+	return {
+		digest: (locus_id, allele_id)
+		for digest, locus_id, allele_id in _sql_cur.execute(sql, batch)
+	}
+
+
+def update_classification(genome_id, locus_results, match_info):
+	"""Update locus classification for an input.
+
+	Parameters
+	----------
+	genome_id : int
+		Integer identifier attributed to the input.
+	locus_results : dict
+		Dictionary with the matches found for the locus
+		in the inputs.
+	match_info : list
+		List with information about the match found for
+		the locus.
+
+	Returns
+	-------
+	locus_results : dict
+		Updated results.
+	"""
+	# Add data about match
+	locus_results.setdefault(genome_id, [match_info[3]]).append(match_info)
+
+	# Get all classifications
+	classes_list = [c[3] for c in locus_results[genome_id][1:]]
+	# Evaluate classification for genomes with multiple matches
+	if len(classes_list) > 1:
+		classes_counts = Counter(classes_list)
+		# Multiple matches, single class
+		if len(classes_counts) == 1:
+			if 'EXC' in classes_counts:
+				locus_results[genome_id][0] = 'NIPHEM'
+			# Multiple INF, ASM, ALM, etc classes are classified as NIPH
+			else:
+				locus_results[genome_id][0] = 'NIPH'
+		# Multiple matches and classes
+		elif len(classes_counts) > 1:
+			# Inputs that include both EXC and INF are classified as NIPH
+			if 'EXC' in classes_counts and 'INF' in classes_counts:
+				locus_results[genome_id][0] = 'NIPH'
+			# Any class plus PLOT3, PLOT5 or LOTSC are classified as NIPH
+			elif any([c in ['PLOT3', 'PLOT5', 'LOTSC'] for c in classes_counts]) is True:
+				locus_results[genome_id][0] = 'NIPH'
+			# EXC or INF with ASM/ALM
+			elif 'EXC' in classes_counts or 'INF' in classes_counts:
+				match_count = classes_counts.get('EXC', classes_counts['INF'])
+				# Single EXC or INF classified as EXC or INF even if there are ASM/ALM
+				if match_count == 1:
+					locus_results[genome_id][0] = 'EXC' if 'EXC' in classes_counts else 'INF'
+				# Multiple EXC or INF classified as NIPH
+				else:
+					locus_results[genome_id][0] = 'NIPH'
+			# Multiple ASM and ALM are classified as NIPH
+			else:
+				locus_results[genome_id][0] = 'NIPH'
+
+	return locus_results
+
+
+def find_dna_exact_matches(allele_db, cds_hashtable, duplicates_per_input, loci_files, classification_files, workers):
+	"""Find exact matches at DNA level.
+
+	Parameters
+	----------
+	table_file : str
+		Path to the file with the pre-computed SHA-256 hashes for the
+		alleles in the schema.
+	cds_hashtable : dict
+		Dictionary with SHA-256 hashes for distinct DNA sequences
+		extracted from the inputs and lists of genome integer
+		identifiers enconded with the polyline algorithm as values.
+	loci_files : dict
+		Dictionary with the loci integer identifiers as keys and the
+		paths to the loci FASTA files as values.
+	classification_files : dict
+		Dictionary with the paths to the loci FASTA files as keys and
+		the paths to the files with classification results as values.
+
+	Returns
+	-------
+	matched_seqids : list
+		Sequence identifiers of the distinct CDSs that matched
+		alleles in the schema.
+	total_matches : int
+		Total number of exact matches.
+	distinct_seqids_total : int
+		Total number of distinct CDSs that matched alleles in
+		the schema
+	"""
+	match_limit = 100000
+	inmemory_matches = 0
+	distinct_matches = 0
+	# Store digests matching schema alleles
+	# This should not duplicate the 16-byte digests, it should point to the same object used as key in the hash table
+	matched_digests = set()
+	total_matches = 0
+	grouped_matches = {}
+	progress_steps = math.ceil(len(cds_hashtable)/900)
+	with Pool(processes=workers, initializer=init_sqlite_worker, initargs=(allele_db,)) as pool:
+		for i, results in enumerate(tqdm(pool.imap(process_sqlite_batch_alleles, im.lazy_iter_batches(cds_hashtable, 900), chunksize=1), total=progress_steps, desc="Finding exact matches")):
+			# Returns dict mapping digests to locus_id, allele_id tuples
+			# Group matches per locus
+			for digest, match in results.items():
+				distinct_matches += 1
+				matched_digests.add(digest)
+				# Keep only data for loci that are being used for allele calling
+				if match[0] in loci_files:
+					grouped_matches.setdefault(match[0], []).append((digest, match[1]))
+					inmemory_matches += 1
+
+			# Only process matches to assign classifications after accumulating a lot of matches
+			# But not too many to avoid using too much memory
+			# Assigning classifications after completing each task would lead to much I/O
+			if inmemory_matches >= match_limit or i+1 == progress_steps:
+				# Update classifications
+				for locus_id, matches in grouped_matches.items():
+					locus_file = classification_files[loci_files[locus_id]]
+					locus_classifications = fo.pickle_loader(locus_file)
+
+					for m in matches:
+						repid, matched_inputs = cds_hashtable[m[0]]
+						match_data = (m[1], repid, m[0], "EXC", 1.0)
+						for gid in matched_inputs:
+							locus_classifications = update_classification(gid, locus_classifications, match_data)
+
+						total_matches += len(matched_inputs)
+
+					# Save updated classifications
+					fo.pickle_dumper(locus_classifications, locus_file)
+
+				inmemory_matches = 0
+				grouped_matches = {}
+
+	return total_matches, distinct_matches, matched_digests
+
+
+def find_protein_exact_matches(allele_db, protein_hashtable, cds_hashtable, duplicates_per_input, loci_files, classification_files, workers):
+	""""""
+	match_limit = 100000
+	inmemory_matches = 0
+	distinct_matches = 0
+	distinct_pmatches = 0
+	# Store digests matching schema alleles
+	# This should not duplicate the 16-byte digests, it should point to the same object used as key in the hash table
+	matched_digests = set()
+	total_matches = 0
+	grouped_matches = {}
+	progress_steps = math.ceil(len(protein_hashtable)/900)
+	with Pool(processes=workers, initializer=init_sqlite_worker, initargs=(allele_db,)) as pool:
+		for i, results in enumerate(tqdm(pool.imap(process_sqlite_batch_translated_alleles, im.lazy_iter_batches(protein_hashtable, 900), chunksize=1), total=progress_steps, desc="Finding exact matches")):
+			# Returns dict mapping digests to locus_id, allele_id tuples
+			# Group matches per locus
+			for digest, match in results.items():
+				distinct_pmatches += 1
+				matched_digests.add(digest)
+				# Keep only data for loci that are being used for allele calling
+				if match[0] in loci_files:
+					grouped_matches.setdefault(match[0], []).append((digest, match[1]))
+					inmemory_matches += 1
+
+			# Only process matches to assign classifications after accumulating a lot of matches
+			# But not too many to avoid using too much memory
+			# Assigning classifications after completing each task would lead to much I/O
+			if inmemory_matches >= match_limit or i+1 == progress_steps:				
+				# Update classifications
+				for locus_id, matches in grouped_matches.items():
+					locus_matched_cds_hashes = set()
+					locus_file = classification_files[loci_files[locus_id]]
+					locus_classifications = fo.pickle_loader(locus_file)
+
+					for m in matches:
+						# Get distinct seqids for the CDS that code for the protein
+						matched_protids = protein_hashtable[m[0]]
+						# Unpack the 16-byte seqids
+						matched_protids = [seqid for (seqid,) in struct.iter_unpack("32s", matched_protids)]
+						distinct_matches += len(matched_protids)
+						# For each distinct CDS digest
+						for p in matched_protids:
+							# Get list of inputs with CDS
+							repid, matched_inputs = cds_hashtable[binascii.unhexlify(p)]
+							total_matches += len(matched_inputs)
+							for gid in matched_inputs:
+								# First time seeing CDS
+								if p not in locus_matched_cds_hashes:
+									current_class = "INF"
+									locus_matched_cds_hashes.add(p)
+								else:
+									current_class = "EXC"
+								match_data = (m[1], m[0] , p , current_class, 1.0)
+								locus_classifications = update_classification(gid, locus_classifications, match_data)
+
+				# Save updated results for the locus
+				fo.pickle_dumper(locus_classifications, locus_file)
+
+	return total_matches, distinct_matches, distinct_pmatches, matched_digests
+
+
+####################
+
+
+# def protein_exact_matches(table_file, translated_hashtable, loci_files,
+# 						  classification_files, distinct_cds_index,
+# 						  cds_hashtable, previous_hashes):
+# 	"""Find exact matches at protein level.
+
+# 	Parameters
+# 	----------
+# 	table_file : str
+# 		Path to the file with the pre-computed SHA-256 hashes for the
+# 		alleles in the schema.
+# 	translated_hashtable : dict
+# 		Dictionary with SHA-256 hashes for distinct protein sequences
+# 		extracted from the inputs and lists of sequence identifiers
+# 		enconded with the polyline algorithm as values.
+# 	loci_files : dict
+# 		Dictionary with the loci integer identifiers as keys and the
+# 		paths to the loci FASTA files as values.
+# 	classification_files : dict
+# 		Dictionary with the paths to the loci FASTA files as keys and
+# 		the paths to the files with classification results as values.
+# 	input_ids : dict
+# 		Dictionary with input integer identifiers as keys
+# 		and input sequence identifiers as values.
+# 	distinct_cds_index : Bio.File._IndexedSeqFileDict
+# 		Biopython index for the Fasta file with distinct CDSs.
+# 	cds_hashtable : dict
+# 		Dictionary with SHA-256 hashes for distinct DNA sequences
+# 		extracted from the inputs and lists of genome integer
+# 		identifiers enconded with the polyline algorithm as values.
+# 	previous_hashes : set
+# 		Set of protein hashes that were matched in the previous
+# 		function calls.
+
+# 	Returns
+# 	-------
+# 	matched_seqids : list
+# 		Sequence identifiers of the distinct CDSs that matched.
+# 	distinct_seqids_total : int
+# 		Total number of distinct CDSs that matched.
+# 	total_matches : int
+# 		Total number of CDSs that matched.
+# 	distinct_protids_total : int
+# 		Total number of distinct protids that matched.
+# 	inferred_lengths : dict
+# 		Dictionary with loci identifiers as keys and lists with
+# 		the size of newly inferred alleles as values. Used to
+# 		update the loci mode values.
+# 	previous_hashes : set
+# 		Set of protein hashes that were matched in the previous
+# 		function calls and in the current call.
+# 	"""
+# 	hashes_table = fo.pickle_loader(table_file)
+# 	common = set(hashes_table.keys()).intersection(set(translated_hashtable.keys()))
+# 	common_data = {c: hashes_table[c] for c in common}
+# 	sorted_common = sorted(list(common_data.items()), key=lambda x: x[1][0][0])
+# 	# Group matches by locus
+# 	loci_matches = {}
+# 	for r in sorted_common:
+# 		# Only gets information about the first locus and first match
+# 		# Does not get additional info if translated allele matches multiple
+# 		# alleles in a single locus or multiple alleles in different loci
+# 		loci_matches.setdefault(r[1][0][0], []).append((r[0], r[1][0][1]))
+
+# 	loci_matches = {loci_files[k]: v for k, v in loci_matches.items() if k in loci_files}
+
+# 	# Total number of matches
+# 	total_matches = 0
+# 	matched_seqids = []
+# 	# Total number of distinct seqids matched
+# 	distinct_seqids_total = 0
+# 	# Total number of distinct protids matched
+# 	distinct_protids_total = 0
+# 	inferred_lengths = {}
+# 	for g, results in loci_matches.items():
+# 		locus_file = classification_files[g]
+# 		locus_classifications = fo.pickle_loader(locus_file)
+# 		# Total locus matches
+# 		locus_total_matches = 0
+# 		# List of distinct seqids matched
+# 		locus_distinct_seqids = []
+# 		# Total number of distinct protids matched
+# 		locus_distinct_protids_total = 0
+# 		# Set of CDS hashes that matched
+# 		locus_matched_cds_hashes = set()
+# 		# Store length of new alleles to update mode value
+# 		locus_inferred_lengths = []
+# 		for r in results:
+# 			# Do not proceed if the protein hash was in another pre-computed table
+# 			if r[0] in translated_hashtable and r[0] not in previous_hashes:
+# 				# Get protids for distinct DNA CDSs
+# 				matched_protids = im.decompress_string_list(translated_hashtable[r[0]])
+# 				locus_distinct_seqids.extend(matched_protids)
+# 				locus_distinct_protids_total += 1
+# 				# For each distinct CDS that codes for the protein
+# 				for m in matched_protids:
+# 					cds = str(distinct_cds_index.get(m).seq)
+# 					cds_hash = im.hash_sequence(cds)
+# 					# Get IDs of genomes that contain the CDS
+# 					matched_inputs = im.polyline_decoding(cds_hashtable[cds_hash][1])
+# 					locus_total_matches += len(matched_inputs)-1
+# 					# For each genome ID that contains the CDS
+# 					for gid in matched_inputs[1:]:
+# 						# First time seeing CDS
+# 						if cds_hash not in locus_matched_cds_hashes:
+# 							current_class = 'INF'
+# 							locus_matched_cds_hashes.add(cds_hash)
+# 							locus_inferred_lengths.append(len(cds))
+# 						else:
+# 							current_class = 'EXC'
+# 						# For protein exact matches, the seqid of the translated allele,
+# 						# the seqid of the protein chosen as representative during sequence deduplication,
+# 						match_data = (r[1], m, cds_hash, current_class, 1.0)
+# 						locus_classifications = update_classification(gid, locus_classifications,
+# 																	  match_data)
+
+# 		# Save updated results for locus
+# 		fo.pickle_dumper(locus_classifications, locus_file)
+# 		matched_seqids.extend(locus_distinct_seqids)
+# 		distinct_seqids_total += len(locus_distinct_seqids)
+# 		total_matches += locus_total_matches
+# 		distinct_protids_total += locus_distinct_protids_total
+# 		# Update locus mode
+# 		if len(locus_inferred_lengths) > 0:
+# 			locus_id = fo.file_basename(g, False)
+# 			inferred_lengths[locus_id] = locus_inferred_lengths
+
+# 	# Save hashes to avoid classifying a protein hash that is in multiple PROTEINtables
+# 	previous_hashes = previous_hashes.union(common)
+
+# 	return [matched_seqids, distinct_seqids_total, total_matches,
+# 			distinct_protids_total, inferred_lengths, previous_hashes]
+
+
+####################
+
+def compute_self_scores(schema_directory, temp_directory, translation_table, workers):
+	""""""
+	short_dir = fo.join_paths(schema_directory, ["short"])
+	short_files = fo.listdir(short_dir, full_path=True)
+	short_loci_files = fo.filter_by_extension(short_files, [".fasta"])[0]
+
+	# Create a temp directory to store files
+	selfscore_tempdir = fo.join_paths(temp_directory, ["selfscore_temp"])
+	fo.create_directory(selfscore_tempdir)
+
+	# Concatenate all files
+	concat_file = fo.join_paths(selfscore_tempdir, ["concat.fasta"])
+	fo.concatenate_files(short_loci_files, concat_file)
+	# Translate
+	concat_translated_file = fo.join_paths(selfscore_tempdir, ["concat_translated.fasta"])
+	# Set minimum length to 0 to avoid excluding any representative alleles
+	_, _, _ = translate_fasta(concat_file, concat_translated_file, translation_table, 0, workers, 8)
+
+	# Use DIAMOND for all-vs-all alignment to get self-scores
+	# Create a DIAMOND database
+	diamond_db = fo.join_paths(selfscore_tempdir, ["concat_translated_db"])
+	bw.make_diamond_db(concat_translated_file, diamond_db)
+
+	# All-vs-all alignment
+	diamond_outfile = fo.join_paths(selfscore_tempdir, ["diamond_results.tsv"])
+	bw.run_diamond(concat_translated_file, diamond_db, diamond_outfile, workers)
+
+####### Need to add the DNA sequence length to the dict with self-scores
+
+	# Filter the results based on the BSR threshold
+	# Do a first pass to get the self-scores
+	self_scores = sm.extract_self_scores(diamond_outfile)
+	self_scores_file = fo.join_paths(short_dir, ["self_scores"])
+	fo.pickle_dumper(self_scores, self_scores_file)
+
+	return self_scores_file
+
+
+
+
+####################
 
 
 def blast_clusters(clusters, sequences, id_mapping, output_directory,
@@ -752,6 +1226,39 @@ def blast_clusters(clusters, sequences, id_mapping, output_directory,
 											  cpu_cores)
 
 	return [blast_results, blastp_results_dir]
+
+
+def exclude_small(fasta_file, minimum_length, variation=0):
+	"""Identify sequences smaller that a specified length value.
+
+	Parameters
+	----------
+	fasta_file : str
+		Path to a FASTA file.
+	minimum_length : int
+		Sequences with a length value below this value are
+		considered small.
+	variation : float
+		Accept sequences with length variation of up to
+		minus (`minimum_length`*`variation`).
+
+	Returns
+	-------
+	small_seqids : list
+		List with the sequence identifiers of small
+		sequences.
+	ss_lines : list
+		List with one string per small sequence. Each string
+		represents an exception message for a sequence that
+		is small.
+	"""
+	# determine small sequences and keep their seqids
+	small_seqids = sm.determine_small(fasta_file, minimum_length, variation)
+
+	ss_lines = ['{0}: smaller than {1} chars'.format(seqid, minimum_length)
+				for seqid in small_seqids]
+
+	return [small_seqids, ss_lines]
 
 
 def compute_bsr(subject_score, query_score):
@@ -941,8 +1448,7 @@ def determine_self_scores(fasta_file, output_directory, makeblastdb_path,
 				dna_length = (int(rep_results[0][3])*3)+3
 				self_scores[rep_results[0][0]] = (dna_length, float(rep_results[0][6]))
 			else:
-				print('Could not determine the self-alignment raw '
-					  f'score for {rep_results[0][0]}')
+				print(f'Could not determine the self-alignment raw score for {rep_results[0][0]}')
 
 	# Convert back to original IDs
 	self_scores = {id_mapping[k]: v for k, v in self_scores.items()}

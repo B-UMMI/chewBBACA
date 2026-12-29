@@ -50,6 +50,22 @@ def sequence_generator(input_file):
 	return records
 
 
+def index_fasta_ondisk(fasta_file):
+	""""""
+	# Define the index file name
+	index_file = fasta_file.replace('fasta', 'idx')
+	# Create the index file on disk
+	fasta_index = SeqIO.index_db(index_file, fasta_file, 'fasta')
+	fasta_index.close()
+
+	return index_file
+
+
+def fasta_index_handle(index_path):
+	""""""
+	return SeqIO.index_db(index_path)
+
+
 def index_fasta(fasta_file, indexed_file=False):
 	"""Create index to retrieve records from a FASTA file more efficiently.
 
@@ -77,7 +93,7 @@ def index_fasta(fasta_file, indexed_file=False):
 	else:
 		fasta_index = SeqIO.index(fasta_file, 'fasta')
 
-	return fasta_index
+	return fasta_index, index_file
 
 
 def import_sequences(input_file):
@@ -309,11 +325,12 @@ def sequence_lengths(fasta_file, hashed=False):
 		sequence lengths as values.
 	"""
 	records = sequence_generator(fasta_file)
-	if hashed is False:
-		lengths = {rec.id: len(rec.seq) for rec in records}
-	else:
-		lengths = {im.hash_sequence(str(rec.seq)):
-				   len(rec.seq) for rec in records}
+	# if hashed is False:
+	# 	lengths = {rec.id: len(rec.seq) for rec in records}
+	# else:
+	# 	lengths = {im.hash_sequence(str(rec.seq)):
+	# 			   len(rec.seq) for rec in records}
+	lengths = {rec.id: len(rec.seq) for rec in records}
 
 	return lengths
 

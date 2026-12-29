@@ -310,7 +310,7 @@ def input_is_fasta(input_path):
 		- If the provided input is a FASTA file.
 	"""
 	# Check if input is a single FASTA file
-	if fo.is_file(input_path)[0]:
+	if fo.is_file(input_path):
 		if fao.validate_fasta(input_path):
 			sys.exit(gct.FASTA_INPUT_EXCEPTION.format(input_path))
 
@@ -511,7 +511,7 @@ def parentdir_exists(input_path):
 		- If the parent directory for the provided path does not exist.
 	"""
 	parent_dir = fo.get_parent_directory(input_path)
-	if not fo.is_directory(parent_dir)[0]:
+	if not fo.is_directory(parent_dir):
 		raise ValueError(f"Parent directory for '{input_path}' does not exist.")
 
 	return input_path
@@ -802,7 +802,7 @@ WordSize = Annotated[int,
 						   le=gct.WORD_SIZE_MAX)]
 
 WindowSize = Annotated[int,
-					   Field(default=gct.WORD_SIZE_DEFAULT,
+					   Field(default=gct.WINDOW_SIZE_DEFAULT,
 					         ge=gct.WINDOW_SIZE_MIN,
 							 le=gct.WINDOW_SIZE_MAX)]
 
@@ -885,4 +885,8 @@ class InputsNoPredictions(Exception):
 	"""Raised when Pyrodigal cannot predict genes from any of the input files"""
 	pass
 
+
+class DiamondError(Exception):
+	""""""
+	pass
 

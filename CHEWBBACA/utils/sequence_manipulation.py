@@ -12,13 +12,11 @@ Code documentation
 """
 
 
-import hashlib
+import csv
 from collections import Counter
-from multiprocessing import Pool
 
-from tqdm import tqdm
 from Bio.Seq import Seq
-from pyroaring import BitMap
+from loguru import logger
 
 try:
 	import global_constants as gct
@@ -48,10 +46,10 @@ def translate_sequence(dna_str, table_id):
 		Protein sequence created by translating the
 		input DNA sequence.
 	"""
-	myseq_obj = Seq(dna_str)
-	protseq = Seq.translate(myseq_obj, table=table_id, cds=True)
+	protseq_obj = Seq(dna_str).translate(table=table_id, cds=True)
+	prot_bytes = bytes(protseq_obj)
 
-	return protseq
+	return prot_bytes
 
 
 def translate_dna_aux(dna_sequence, method, table_id):
@@ -111,7 +109,7 @@ def translate_dna_aux(dna_sequence, method, table_id):
 		except Exception as argh:
 			return argh
 
-	return [protseq, myseq]
+	return protseq
 
 
 def translate_dna(dna_sequence, table_id, min_len):
@@ -154,19 +152,19 @@ def translate_dna(dna_sequence, table_id, min_len):
 	strands = ['sense', 'antisense', 'revsense', 'revantisense']
 	translating_methods = ['original', 'revcomp', 'rev', 'revrevcomp']
 
-	# check if the sequence has ambiguous bases
+	# Check if the sequence has ambiguous bases
 	valid_dna = im.check_str_alphabet(original_seq, gct.NUCLEOTIDES)
 	if valid_dna is not True:
-		return 'ambiguous or invalid characters'
+		return gct.AMBIGUOUS_CDS
 
 	# check if sequence size is multiple of three
 	valid_length = im.check_str_multiple(original_seq, 3)
 	if valid_length is not True:
-		return 'sequence length is not a multiple of 3'
+		return gct.INVALID_CDS_LENGTH
 
 	# check if sequence is not shorter than the accepted minimum length
 	if len(original_seq) < min_len:
-		return 'sequence shorter than {0} nucleotides'.format(min_len)
+		return gct.SHORT_CDS.format(min_len)
 
 	# try to translate in 4 different orientations
 	# or reach the conclusion that the sequence cannot be translated
@@ -174,19 +172,19 @@ def translate_dna(dna_sequence, table_id, min_len):
 	translated = False
 	while translated is False:
 		translated_seq = translate_dna_aux(original_seq, translating_methods[i], table_id)
-		if not isinstance(translated_seq, list):
+		if not isinstance(translated_seq, bytes):
 			exception_collector.append('{0}({1})'.format(strands[i],
 														 translated_seq.args[0]))
 
 		i += 1
-		if i == len(strands) or isinstance(translated_seq, list) is True:
+		if i == len(strands) or isinstance(translated_seq, bytes) is True:
 			translated = True
 
 	coding_strand = strands[i-1]
 
 	# if the sequence could be translated, return list with protein and DNA
 	# sequence in correct orientation
-	if isinstance(translated_seq, list):
+	if isinstance(translated_seq, bytes):
 		return [translated_seq, coding_strand]
 	# if it could not be translated, return the string with all exception
 	# that were collected
@@ -266,8 +264,7 @@ def determine_mode(values):
 	# Order by frequency
 	most_common = counts.most_common()
 	# Get first value and any other value with same frequency
-	modes = [m[0] for m in most_common
-			 if m[1] == most_common[0][1]]
+	modes = [m[0] for m in most_common if m[1] == most_common[0][1]]
 
 	return modes
 
@@ -383,50 +380,6 @@ def translate_coding_sequences(seqids, protein_file, sequences_file, translation
 	return [invalid_alleles, total_seqs]
 
 
-def hash_genes(args):
-	""""""
-	genome_id, fasta_path = args
-	records = fao.sequence_generator(fasta_path)
-	hashed_records = []
-	for rec in records:
-		seq_id = rec.id
-		sequence = str(rec.seq)
-		blake2b_digest = hashlib.blake2b(sequence.encode(), digest_size=16).digest()
-		hashed_records.append((blake2b_digest, seq_id, genome_id, sequence))
-
-	return hashed_records
-
-
-def deduplicate_predicted_genes(input_fastas, output_fasta, workers):
-	"""
-	"""
-	distinct_seqs = {}
-	tasks = list(enumerate(input_fastas))
-
-	with (open(output_fasta, "w", buffering=1024 * 1024) as outfile, Pool(processes=workers) as pool):
-		for records in tqdm(pool.imap(hash_genes, tasks, chunksize=10), total=len(tasks), desc="Processing"):
-			for digest, seq_id, genome_id, seq in records:
-				entry = distinct_seqs.get(digest)
-				# Current sequence has not been processed before
-				if entry is None:
-					# Write distinct record to FASTA file
-					formatted_record = f">{seq_id}\n{seq}\n"
-					outfile.write(formatted_record)
-
-					# Create BitMap object to store genome IDs
-					# Genome IDs are added sorted, but it should not be necessary to have them sorted
-					# Store entry about new distinct record in the hash table
-					distinct_seqs[digest] = (seq_id, BitMap([genome_id]))
-				else:
-					# Sequence has been processed before
-					# Simply add teh genome ID to the BitMap object
-					# The same genome ID may appear multiple times if the genome has multiple copies of the sequence
-					distinct_seqs[digest][1].add(genome_id)
-
-	return distinct_seqs
-
-
-
 def determine_small(sequences_file, minimum_length, variation=0):
 	"""Find protein sequences that are shorter than a specified length.
 
@@ -456,7 +409,19 @@ def determine_small(sequences_file, minimum_length, variation=0):
 	return small_seqids
 
 
-def apply_bsr(blast_results, fasta_file, bsr):
+def extract_self_scores(diamond_outfile):
+	""""""
+	self_scores = {}
+	with open(diamond_outfile, "r", buffering=1024 * 1024) as infile:
+		for line in infile:
+			qseqid, qlen, sseqid, slen, _, score = line.split("\t")
+			if qseqid == sseqid:
+				self_scores[qseqid] = float(score)
+
+	return self_scores
+
+
+def apply_bsr(diamond_outfile, self_scores, bsr_threshold):
 	"""Find similar sequences based on the BLAST Score Ratio.
 
 	Parameters
@@ -464,9 +429,6 @@ def apply_bsr(blast_results, fasta_file, bsr):
 	blast_results : list
 		List with the path to a file with BLAST
 		results in tabular format.
-	fasta_file : str
-		Path to a FASTA file that contains the
-		sequences that were aligned.
 	bsr : float
 		The BSR value to use as threshold
 
@@ -476,42 +438,25 @@ def apply_bsr(blast_results, fasta_file, bsr):
 		List with the identifiers of the sequences
 		that were highly similar to other sequences.
 	"""
-	# Separate self-results from other results
-	self_scores = {r[0]: r[-1] for r in blast_results if r[0] == r[4]}
-	blast_results = [r for r in blast_results if r[0] != r[4]]
+	excluded = set()
+	with open(diamond_outfile, "r", buffering=1024 * 1024) as infile:
+		for line in infile:
+			# Lines end with "\n" and the score value includes it
+			# That is not a problem because the "\n" is ignored by float()
+			qseqid, qlen, sseqid, slen, _, score = line.split("\t")
+			# Do not evaluate match if any of the sequences has been excluded or if it is a self-alignment
+			if qseqid in excluded or sseqid in excluded or qseqid == sseqid:
+				continue
 
-	# Determine sequence lengths
-	lengths = {}
-	for k in self_scores:
-		record = fasta_file.get(k)
-		sequence = str(record.seq)
-		lengths[k] = len(sequence)
-
-	# Exclude based on BSR
-	excluded_alleles = []
-	for result in blast_results:
-		query = result[0]
-		target = result[4]
-		score = result[-1]
-		if query not in excluded_alleles:
-			# Determine sequence to exclude based on BSR
+			# It is possible to not have a self-score for some queries
+			# This issue occurs less frequently with DIAMOND than with BLAST
 			try:
-				self_blast_score = self_scores[query]
-				query_length = lengths[query]
-				target_length = lengths[target]
-				blast_score_ratio = float(score)/float(self_blast_score)
+				self_score = self_scores[qseqid]
+				hit_bsr = float(score)/self_score
+				if hit_bsr >= bsr_threshold:
+					# The length values need to be converted to int
+					excluded.add(min([(int(slen), sseqid), (int(qlen), qseqid)], key=lambda x: x[0])[1])
+			except Exception as e:
+				logger.error(f"Cannot process {line} because the self-score for {qseqid} is missing.")
 
-				# Only proceed if target has not been excluded
-				if blast_score_ratio >= bsr and target not in excluded_alleles:
-					# Exclude query if target is bigger
-					if target_length > query_length and query not in excluded_alleles:
-						excluded_alleles.append(query)
-					# Exclude target if query is bigger
-					elif target_length <= query_length:
-						excluded_alleles.append(target)
-			# It might not be possible to determine the self-score for some sequences
-			# This might be related with composition-based stats being enabled
-			except Exception:
-				excluded_alleles.append(query)
-
-	return excluded_alleles
+	return excluded

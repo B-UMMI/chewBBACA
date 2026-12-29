@@ -16,7 +16,7 @@ Code documentation
 
 
 import os
-import math
+import binascii
 
 from loguru import logger
 
@@ -28,6 +28,7 @@ from CHEWBBACA.utils import (blast_wrapper as bw,
 							 core_functions as cf,
 							 file_operations as fo,
 							 fasta_operations as fao,
+							 sequence_clustering as sc,
 							 sequence_manipulation as sm,
 							 iterables_manipulation as im,
 							 multiprocessing_operations as mo)
@@ -61,10 +62,15 @@ def create_schema_structure(schema_seed_fasta, output_directory, schema_name):
 	fo.create_directory(schema_directory)
 
 	# Import schema representative alleles
-	schema_records = fao.import_sequences(schema_seed_fasta)
+	representative_alleles = fao.import_sequences(schema_seed_fasta)
 	# Convert the CDS identifiers into allele identifiers (add "-protein")
 	# Sequence IDs may include multiple "-", so always split only based on the last one
-	schema_records = {f"{seqid.rsplit('_', 1)[0]}-protein{seqid.rsplit('_', 1)[1]}": seq for seqid, seq in schema_records.items()}
+	schema_records = {}
+	for seqid, seq in representative_alleles.items():
+		genome_id, contig_id, cds_id = seqid.split("|")
+		locus_id = f"{genome_id}-protein{cds_id.split("_")[-1]}"
+		schema_records[locus_id] = seq
+
 	# Replace special chars
 	schema_records = {im.replace_multiple_characters(seqid, gct.CHAR_REPLACEMENTS): seq for seqid, seq in schema_records.items()}
 
@@ -73,13 +79,13 @@ def create_schema_structure(schema_seed_fasta, output_directory, schema_name):
 	# Create loci FASTA files
 	for seqid, seq in schema_records.items():
 		# Representative is the first allele, so it is necessary to add "_1" to the sequence ID
-		current_representative = fao.fasta_str_record(gct.FASTA_RECORD_TEMPLATE, [seqid+'_1', seq])
+		current_representative = fao.fasta_str_record(gct.FASTA_RECORD_TEMPLATE, [seqid+"_1", seq])
 		fo.write_to_file(current_representative, loci_paths[seqid])
 
-	# Create 'short' directory with the FASTA files that contain only the representative alleles
+	# Create "short" directory with the FASTA files that contain only the representative alleles
 	fo.create_short(loci_paths.values(), schema_directory)
 
-	return loci_paths
+	return schema_directory
 
 
 def create_schema_seed(config):
@@ -112,7 +118,6 @@ def create_schema_seed(config):
 			logger.warning(f"{gct.PREDICTGENES_NO_PREDICTIONS}")
 			raise gval.InputsNoPredictions
 	# Inputs are FASTA files with the predicted CDSs
-
 	##### With the new sequence deduplication approach, maybe it is not necessary to rename the sequences?
 	##### Or maybe it is still necessary to ensure the consistency of locus naming
 	else:
@@ -175,253 +180,196 @@ def create_schema_seed(config):
 		failed_outfile = fo.join_paths(config.output_directory, [gct.GENE_PREDICTION_FAILURES_BASENAME])
 		fo.write_lines(failed_lines, failed_outfile)
 
+	# DNA deduplication
+	logger.info("Identifying distinct dna sequences...")
 	# Create directory to store files from pre-process steps
-	preprocess_dir = fo.join_paths(temp_directory, ["1_cds_preprocess"])
-	fo.create_directory(preprocess_dir)
+	dna_deduplication_dir = fo.join_paths(temp_directory, ["1_dna_deduplication"])
+	fo.create_directory(dna_deduplication_dir)
+	logger.info(f"Saving results of DNA deduplication to {dna_deduplication_dir}")
+	# Deduplicate predicted CDSs
+	distinct_dna_file = fo.join_paths(dna_deduplication_dir, ["distinct_dna.fasta"])
+	distinct_dna_hashtable, _ = cf.deduplicate_predicted_genes(cds_fastas, distinct_dna_file, config.cpu_cores)
+	logger.info(f"Identified {len(distinct_dna_hashtable)} distinct CDSs and excluded {total_cdss-len(distinct_dna_hashtable)} duplicated CDSs.")
+	logger.info(f"FASTA file with the distinct CDS sequences saved to {distinct_dna_file}")
+	# Save hash table with data about distinct CDSs to file
+	distinct_dna_hashtable_file = fo.join_paths(dna_deduplication_dir, ["distinct_dna_hashtable"])
+	fo.pickle_dumper(distinct_dna_hashtable, distinct_dna_hashtable_file)
+	logger.info(f"Pickle file with the hash table containing the data for the distinct CDSs saved to {distinct_dna_hashtable_file}")
 
-#############################
+	# Distinct CDS translation
+	logger.info(f"Translating {len(distinct_dna_hashtable)} distinct CDSs...")
+	dna_translation_dir = fo.join_paths(temp_directory, ["2_dna_translation"])
+	fo.create_directory(dna_translation_dir)
+	logger.info(f"Saving results of DNA translation to {dna_translation_dir}")
+	protein_file = fo.join_paths(dna_translation_dir, ["translated.fasta"])
+	invalid_records, total_trecords, total_irecords = cf.translate_fasta(distinct_dna_file, protein_file, config.translation_table, config.minimum_length, config.cpu_cores, 8)
+	logger.info(f"Saved {total_trecords} translated distinct CDSs to {protein_file}")
+	logger.info(f"{total_irecords} distinct CDSs were excluded during translation.")
 
-	distinct_file = fo.join_paths(preprocess_dir, ["distinct.fasta"])
-	distinct_seqids = sm.deduplicate_predicted_genes(cds_fastas, distinct_file, config.cpu_cores)
-	#fo.pickle_dumper(distinct_seqids, fo.join_paths(preprocess_dir, ["distinct"]))
+	# Create files with the list of excluded CDSs and number of excluded CDSs per input genome
+	invalid_count = {}
+	invalid_alleles = []
+	for k, v in invalid_records.items():
+		logger.info(f"{len(v)} had {k}.")
+		invalid_seqids = [(distinct_dna_hashtable[binascii.unhexlify(i)][0]).decode() for i in v]
+		for seqid in invalid_seqids:
+			gid = seqid.split("|")[0]
+			if gid in invalid_count:
+				invalid_count[gid] += 1
+			else:
+				invalid_count[gid] = 0
+			invalid_alleles.append(f"{seqid}: {k}")
 
-	# Only need the seqids
-	distinct_seqids = [v[0] for k, v in distinct_seqids.items()]
-
-##############################
-
-	logger.info(f"Identified {len(distinct_seqids)} distinct CDSs and excluded {total_cdss-len(distinct_seqids)} duplicated CDSs.")
-
-	# Index FASTA file with distinct DNA sequences
-	dna_index = fao.index_fasta(distinct_file)
-
-	# Create directory to store translation results
-	cds_translation_dir = fo.join_paths(preprocess_dir, ["cds_translation"])
-	fo.create_directory(cds_translation_dir)
-	logger.info(f"Translating {len(distinct_seqids)} CDS...")
-	# This step excludes small sequences
-	ts_results = cf.translate_sequences(distinct_seqids, distinct_file,
-										cds_translation_dir,
-										config.translation_table,
-										config.minimum_length,
-										config.cpu_cores)
-
-	protein_file, ut_seqids, ut_lines = ts_results
-	logger.info(f"{len(ut_seqids)} CDSs could not be translated.")
-
-	# Create file with list of invalid distinct CDSs
-	invalid_file = fo.join_paths(config.output_directory, [gct.INVALID_CDS_BASENAME])
-	invalid_alleles = im.join_list(im.sort_iterable(ut_lines), "\n")
-	fo.write_to_file(invalid_alleles, invalid_file, "w", "\n")
-##### Should count the number of invalid CDSs per input like in AlleleCall
+	# Write file with the list of excluded CDSs
+	invalid_alleles_file = fo.join_paths(config.output_directory, [gct.INVALID_CDS_BASENAME])
+	invalid_alleles_outtext = im.join_list(invalid_alleles, "\n")
+	fo.write_to_file(invalid_alleles_outtext, invalid_alleles_file, "w", "\n")
+	logger.info(f"Wrote list of distinct CDSs excluded during translation to {invalid_alleles_file}")
+	# Write file with the number of excluded CDSs per input genome
+	invalid_gid_counts_file = fo.join_paths(config.output_directory, [gct.INVALID_GENOME_COUNTS_BASENAME])
+	invalid_gid_counts_outlines = [f"{gid}\t{total}" for gid, total in invalid_count.items()]
+	invalid_gid_counts_outtext = im.join_list(["\t".join(gct.INVALID_GENOME_COUNTS_HEADER)]+invalid_gid_counts_outlines, "\n")
+	fo.write_to_file(invalid_gid_counts_outtext, invalid_gid_counts_file, "w", "\n")
+	logger.info(f"Wrote TSV file with the number of excluded CDSs per input genome to {invalid_gid_counts_file}")
 
 	# Protein deduplication
-	# Create directory to store files from protein deduplication
-	protein_dedup_dir = fo.join_paths(preprocess_dir, ["protein_deduplication"])
-	fo.create_directory(protein_dedup_dir)
 	logger.info("Identifying distinct proteins...")
+	# Create directory to store files from protein deduplication
+	protein_deduplication_dir = fo.join_paths(temp_directory, ["3_protein_deduplication"])
+	fo.create_directory(protein_deduplication_dir)
+	logger.info(f"Saving results of protein deduplication to {protein_deduplication_dir}")
+	# Deduplicate translated CDSs
+	distinct_protein_file = fo.join_paths(protein_deduplication_dir, ["distinct_proteins.fasta"])
+	distinct_proteins_hashtable = cf.deduplicate_proteins(protein_file, distinct_protein_file, 16, config.cpu_cores, 8)
+	logger.info(f"Identified {len(distinct_proteins_hashtable)} distinct proteins and excluded {len(distinct_dna_hashtable)-len(distinct_proteins_hashtable)} duplicated proteins.")
+	logger.info(f"FASTA file with the distinct protein sequences saved to {distinct_protein_file}")
+	distinct_proteins_hashtable_file = fo.join_paths(protein_deduplication_dir, ["distinct_proteins_hashtable"])
+	fo.pickle_dumper(distinct_proteins_hashtable, distinct_proteins_hashtable_file)
+	logger.info(f"Pickle file with the hash table containing the data for the distinct proteins saved to {distinct_proteins_hashtable_file}")
 
-### Should scan the FASTA file with protein sequences to divide it in a number of intervals equal to the number of CPU cores to process in parallel
+	# Need to sort distinct protein sequences by decreasing length before clustering
+	logger.info("Sorting distinct proteins...")
+	distinct_protein_file_sorted = fo.join_paths(protein_deduplication_dir, ["distinct_proteins_sorted.fasta"])
+	# Select function to sort file based on file size
+	if os.path.getsize(distinct_protein_file) <= gct.MAX_IN_MEMORY_BYTES:
+		cf.sort_fasta_in_memory(distinct_protein_file, distinct_protein_file_sorted)
+	else:
+		cf.sort_fasta_byte_offset(distinct_protein_file, distinct_protein_file_sorted)
+	logger.info(f"Saved sorted proteins to {distinct_protein_file_sorted}")
 
-#################### This works for schema creation, but what we need is not a BitMap with the list of genome IDs but a list with the seqids for all distinct DNA sequences encoding each protein
-#################### Instead of STR seqids I can probably store a list of BLAKE2b hashes to redice memory usage a little
-
-	representative_pfasta = fo.join_paths(protein_dedup_dir, ["distinct_proteins.fasta"])
-	representative_pseqids = sm.deduplicate_predicted_genes([protein_file], representative_pfasta, config.cpu_cores)
-
-	# Only need the seqids
-	representative_pseqids = [v[0] for k, v in representative_pseqids.items()]
-
-####################
-
-	logger.info(f"Identified {len(representative_pseqids)} distinct proteins and excluded {len(distinct_seqids)-len(representative_pseqids)} duplicated proteins.")
-
-	# Sort remaining seqids
-	schema_seqids = im.sort_iterable(representative_pseqids, sort_key=lambda x: x.lower())
-	logger.info(f"Kept {len(schema_seqids)} sequences after filtering the initial sequences.")
+############ For the tutorial, the set of distinct proteins determined by this version matches v354
 
 	# Protein clustering
+	# We do not need to import proteins into memory to cluster because they are sorted by decreasing length
+	logger.info(f"Clustering {len(distinct_proteins_hashtable)} distinct proteins...")
 	# Create directory to store clustering data
-	clustering_dir = fo.join_paths(temp_directory, ["2_clustering"])
+	clustering_dir = fo.join_paths(temp_directory, ["4_clustering"])
 	fo.create_directory(clustering_dir)
+	logger.info(f"Saving clustering results to {clustering_dir}")
 
-	# Read protein sequences
-	proteins = fao.import_sequences(representative_pfasta)
-
+	# Do not need to import distinct protein sequences
+	# Divide file into chunks and update a single object with cluster data
 	logger.info("Clustering proteins...")
-	# Do not divide based on the number of available cores
-	# It can lead to different results depending on the number of cores
-	# Divide into fixed number of groups
-	group_size = math.ceil(len(proteins)/ct.CREATESCHEMA_CLUSTERING_NGROUPS)
-	cs_results = cf.cluster_sequences(proteins,
-	                                  config.validated_clustering_options.word_size,
-	                                  config.validated_clustering_options.window_size,
-									  config.validated_clustering_options.clustering_similarity,
-									  None,
-									  True,
-									  1,
-									  1,
-									  clustering_dir,
-									  config.cpu_cores,
-									  group_size,
-									  False)
-	logger.info(f"Clustered {len(proteins)} proteins into {len(cs_results)} clusters.")
+	clusters = cf.cluster_proteins(distinct_protein_file_sorted,
+	                              	 config.validated_clustering_options.word_size,
+								  	 config.validated_clustering_options.window_size,
+								  	 config.validated_clustering_options.clustering_similarity,
+								     dict(),
+								     True,
+								     1,
+								  	 config.cpu_cores,
+								  	 8)
+
+############ This version clusters the distinct proteins into a similar number of clusters as v354 (3146 vs 3145)
+############ However, are the clusters similar/equal?
+
+	logger.info(f"Clustered {len(distinct_proteins_hashtable)} proteins into {len(clusters)} clusters.")
+
+	# Save clusters to TSV file
+	clusters_outfile = fo.join_paths(clustering_dir, ["clusters.tsv"])
+	sc.write_clusters_tsv(clusters, clusters_outfile)
 
 	# Exclude based on high similarity to cluster representatives
-	rep_filter_dir = fo.join_paths(clustering_dir, ["representative_filter"])
-	fo.create_directory(rep_filter_dir)
-	logger.info("Removing proteins highly similar to the cluster representative...")
-	cp_results = cf.cluster_representative_filter(cs_results, config.validated_clustering_options.representative_filter, rep_filter_dir)
-	clusters, excluded_seqids, singletons, clustered_sequences = cp_results
-	logger.info(f"Removed {len(excluded_seqids)} sequences.")
-	logger.info(f"Identified {len(singletons)} singletons.")
-	logger.info(f"Remaining sequences after representative and singleton pruning: {clustered_sequences}")
+	logger.info("Excluding proteins highly similar to the cluster representative...")
+	clusters = cf.apply_repfilter(clusters, config.validated_clustering_options.representative_filter, config.cpu_cores)
+	# Save clusters to TSV file
+	repfiltered_clusters_outfile = fo.join_paths(clustering_dir, ["repfiltered_clusters.tsv"])
+	sc.write_clusters_tsv(clusters, repfiltered_clusters_outfile)
 
-	# Remove excluded seqids
-	schema_seqids = list(set(schema_seqids) - excluded_seqids)
+	#logger.info(f"Removed {len(repfiltered_seqids)} sequences.")
+	#logger.info(f"Identified {len(singletons)} singletons.")
+	#logger.info(f"Remaining sequences after representative and singleton pruning: {clustered_sequences}")
 
-	# Exclude based on high similarity to other clustered sequences
-	intra_filter_dir = fo.join_paths(clustering_dir, ["intracluster_filter"])
-	fo.create_directory(intra_filter_dir)
-	logger.info("Removing sequences highly similar to other clustered sequences...")
-	cip_results = cf.cluster_intra_filter(clusters, proteins,
-										  config.validated_clustering_options.word_size,
-										  config.validated_clustering_options.intra_filter,
-										  intra_filter_dir)
-	clusters, intra_excluded = cip_results
-	logger.info(f"Removed {len(intra_excluded)} sequences.")
+	# To apply the intrafilter, we need to redetermine the minimizers for a subset of the sequences
+	# Using SeqIO.index_db() to create on-disk SQLite3 db to retrieve sequences
+	index_file = fao.index_fasta_ondisk(distinct_protein_file_sorted)
 
-	# Remove excluded seqids - we get set of sequences from clusters
-	# plus singletons
-	schema_seqids = list(set(schema_seqids) - set(intra_excluded))
+	logger.info("Excluding proteins highly similar to other clustered sequences...")
+	clusters = cf.apply_intrafilter(clusters, index_file, config.validated_clustering_options.word_size, config.validated_clustering_options.window_size, config.validated_clustering_options.intra_filter, config.cpu_cores)
 
-	# Define BLASTp and makeblastdb paths
-	blastp_path = fo.join_paths(config.blast_path, [gct.BLASTP_ALIAS])
-	makeblastdb_path = fo.join_paths(config.blast_path, [gct.MAKEBLASTDB_ALIAS])
-	blastdb_aliastool_path = fo.join_paths(config.blast_path, [gct.BLASTDB_ALIASTOOL_ALIAS])
+	# Save clusters to TSV file
+	intrafiltered_clusters_outfile = fo.join_paths(clustering_dir, ["intrafiltered_clusters.tsv"])
+	sc.write_clusters_tsv(clusters, intrafiltered_clusters_outfile)
 
-	# Shorten sequence IDs to avoid issues with long identifiers when creating BLAST DBs
-	lcl_distinct_prots = fo.join_paths(clustering_dir, ["distinct_proteins_lcl.fasta"])
-	# Return mapping between new short IDs and original IDs
-	_ = fao.integer_headers(representative_pfasta, lcl_distinct_prots, start=1, limit=50000, prefix=gct.BLASTDB_LCL_PREFIX, id_map=True)
-	# Create BLAST DB
-	blast_db_dir = fo.join_paths(clustering_dir, ["BLASTp_db"])
-	fo.create_directory(blast_db_dir)
-	blast_db = fo.join_paths(blast_db_dir, ["distinct_proteins"])
-	db_std = bw.make_blast_db(makeblastdb_path, lcl_distinct_prots, blast_db, "prot")
-	# Delete FASTA file with LCL IDs
-	fo.remove_files([lcl_distinct_prots])
+	# Create a FASTA file with the remaining sequences in the clusters
+	logger.info("Creating a FASTA file with the remaining sequences in the clusters...")
+	clusters_outfasta = fo.join_paths(clustering_dir, ["filtered_clusters.fasta"])
+	cf.save_cluster_sequences(clusters, index_file, clusters_outfasta)
+	logger.info(f"Saved clustered sequences to {clusters_outfasta}")
 
-	# Create a second FASTA file with the sequence ID format returned by BLAST ('SEQ' instead of 'lcl|SEQ')
-	seq_distinct_prots = fo.join_paths(clustering_dir, ["distinct_proteins_SEQ.fasta"])
-	id_mapping = fao.integer_headers(representative_pfasta, seq_distinct_prots, start=1, limit=50000, prefix=gct.BLASTDB_SEQ_PREFIX, id_map=True)
-	# Return inverse mapping to convert original IDs to renamed IDs for BLASTp
-	inverse_id_mapping = im.invert_dictionary(id_mapping)
+	# Create directory for the final alignment
+	alignment_dir = fo.join_paths(temp_directory, ["final_alignment"])
+	fo.create_directory(alignment_dir)
+	logger.info(f"Created the {alignment_dir} folder to store the results fo the final alignment with DIAMOND.")
 
-	# All-vs-all BLASTp per cluster
-	if len(clusters) > 0:
-		logger.info(f"Clusters to BLAST: {len(clusters)}")
-		logger.info("Performing all-vs-all BLASTp per cluster...")
-		blast_results, blast_results_dir = cf.blast_clusters(clusters,
-													seq_distinct_prots,
-													inverse_id_mapping,
-													clustering_dir, blast_db,
-													blastp_path, config.cpu_cores,
-													blastdb_aliastool_path)
+	# Define path to DIAMOND
+	### blastp_path = fo.join_paths(config.blast_path, [gct.BLASTP_ALIAS])
 
-		blast_files = im.flatten_list(blast_results)
+	# Create a DIAMOND database
+	logger.info(f"Creating a DIAMOND database based on {clusters_outfasta}")
+	diamond_db = fo.join_paths(alignment_dir, ["protein_db"])
+	bw.make_diamond_db(clusters_outfasta, diamond_db)
+	logger.info(f"Created DIAMOND database in {diamond_db}")
 
-		# Compute and exclude based on BSR
-		logger.info("Removing sequences based on high BSR...")
-		bsr_excluded = []
-		for file in blast_files:
-			blast_lines = fo.read_tabular(file)
-			# Convert renamed IDs back to original IDs
-			blast_lines = [[id_mapping[r[0]]] + r[1:4] + [id_mapping[r[4]]] + r[5:] for r in blast_lines]
-			bsr_excluded.append(sm.apply_bsr(blast_lines,
-										 dna_index,
-										 config.blast_score_ratio))
+	# Align remaining protein against DIAMOND database
+	diamond_outfile = fo.join_paths(alignment_dir, ["diamond_results.tsv"])
+	bw.run_diamond(clusters_outfasta, diamond_db, diamond_outfile, config.cpu_cores)
 
-		# Merge BSR results
-		bsr_excluded = set(im.flatten_list(bsr_excluded))
-		schema_seqids = list(set(schema_seqids) - bsr_excluded)
-		logger.info(f"Removed {len(bsr_excluded)} sequences.")
+	# Filter the results based on the BSR threshold
+	# Do a first pass to get the self-scores
+	self_scores = sm.extract_self_scores(diamond_outfile)
+	final_excluded = sm.apply_bsr(diamond_outfile, self_scores, config.blast_score_ratio)
 
-		# Write list of excluded to file
-		blast_excluded_outfile = fo.join_paths(blast_results_dir, ["bsr_excluded.txt"])
-		fo.write_lines(bsr_excluded, blast_excluded_outfile)
+	# Get the seqids for the selected representative alleles
+	selected_proteins = set(self_scores.keys()) - final_excluded
 
-	# Perform final BLAST to identify similar sequences that do not share many/any kmers
-	logger.info(f"{len(schema_seqids)} sequences to compare in final BLASTp.")
-
-	# Sort seqids before final BLASTp to ensure consistent results
-	schema_seqids = im.sort_iterable(schema_seqids, sort_key=lambda x: x.lower())
-
-	# Create directory for final BLASTp
-	final_blast_dir = fo.join_paths(temp_directory, ["3_final_blast"])
-	fo.create_directory(final_blast_dir)
-
-	# Create FASTA file with remaining sequences
-	quasi_schema_file = os.path.join(final_blast_dir, "remaining_sequences.fasta")
-	fao.get_sequences_by_id(proteins, schema_seqids, quasi_schema_file)
-
-	# Shorten sequence IDs to avoid issues with long identifiers when creating BLAST DBs
-	lcl_quasi_schema = fo.join_paths(final_blast_dir, ["remaining_sequences_LCL.fasta"])
-	_ = fao.integer_headers(quasi_schema_file, lcl_quasi_schema, start=1, limit=50000, prefix=gct.BLASTDB_LCL_PREFIX, id_map=True)
-	# Create BLASTp database
-	blast_db = fo.join_paths(final_blast_dir, ["remaining_sequences"])
-	db_std = bw.make_blast_db(makeblastdb_path, lcl_quasi_schema, blast_db, "prot")
-	# Delete FASTA file with LCL IDs
-	fo.remove_files([lcl_quasi_schema])
-
-	# Create a second FASTA file with the sequence ID format returned by BLAST ('SEQ' instead of 'lcl|SEQ')
-	seq_quasi_schema = fo.join_paths(final_blast_dir, ["remaining_sequences_SEQ.fasta"])
-	id_mapping = fao.integer_headers(quasi_schema_file, seq_quasi_schema, start=1, limit=50000, prefix=gct.BLASTDB_SEQ_PREFIX, id_map=True)
-	# Return inverse mapping to convert original IDs to renamed IDs for BLASTp
-	inverse_id_mapping = im.invert_dictionary(id_mapping)
-
-	# Divide FASTA file into groups of 100 sequences to reduce
-	# execution time for large sequence sets
-	split_dir = fo.join_paths(final_blast_dir, ["cds_subsets"])
-	fo.create_directory(split_dir)
-	splitted_fastas = fao.split_seqcount(seq_quasi_schema, split_dir, 100)
-
-	# Create directory to store results from final BLASTp
-	final_blastp_dir = fo.join_paths(final_blast_dir, ["BLAST_results"])
-	fo.create_directory(final_blastp_dir)
-	blast_outputs = [f"{final_blastp_dir}/{fo.file_basename(i[0], False)}_blast_out.tsv" for i in splitted_fastas]
-
-	# Add common arguments to all sublists
-	blast_inputs = [[blastp_path, blast_db, file[0],
-					 blast_outputs[i], 1, 1, bw.run_blast]
-					for i, file in enumerate(splitted_fastas)]
-
-	logger.info("Performing final BLASTp...")
-	blast_results = mo.map_async_parallelizer(blast_inputs,
-											  mo.function_helper,
-											  config.cpu_cores)
-
-	# Concatenate files with BLASTp results
-	blast_output = fo.join_paths(final_blast_dir, ["blast_out_concat.tsv"])
-	blast_output = fo.concatenate_files(blast_outputs, blast_output)
-	blast_lines = fo.read_tabular(blast_output)
-	# Convert renamed IDs back to original IDs
-	blast_lines = [[id_mapping[r[0]]] + r[1:4] + [id_mapping[r[4]]] + r[5:] for r in blast_lines]
-	final_excluded = sm.apply_bsr(blast_lines,
-								  dna_index,
-								  config.blast_score_ratio)
-	schema_seqids = list(set(schema_seqids) - set(final_excluded))
-	logger.info(f"Removed {len(final_excluded)} sequences highly similar to other sequences.")
+	# Get one of the distinct DNA sequences per distinct protein selected as representative
+	schema_seqids = set()
+	for seqid in selected_proteins:
+		unhexed_seqid = binascii.unhexlify(seqid)
+		alleles = distinct_proteins_hashtable[unhexed_seqid]
+		selected_allele = bytes(alleles[:32])
+		selected_allele_seqid = distinct_dna_hashtable[binascii.unhexlify(selected_allele)][0]
+		schema_seqids.add((selected_allele, selected_allele_seqid))
 
 	# Create file with the schema representative sequences
-	loci_representatives = os.path.join(final_blast_dir, "loci_representatives.fasta")
-	fao.get_sequences_by_id(dna_index, schema_seqids, loci_representatives)
+	# Index FASTA file with distinct DNA sequences
+	dna_index_file = fao.index_fasta_ondisk(distinct_dna_file)
+
+	loci_representatives = os.path.join(alignment_dir, "representative_alleles.fasta")
+	with open(loci_representatives, "wb", buffering=4 * 1024 *1024) as outfile:
+		dna_index = fao.fasta_index_handle(dna_index_file)
+		for seqid in schema_seqids:
+			# Get allele sequence
+			allele_sequence = dna_index.get_raw(seqid[0].decode())
+			outrecord = b">%b\n%b" % (seqid[1], allele_sequence.split(b"\n", 1)[1])
+			outfile.write(outrecord)
 
 	# Create schema directory and FASTA files
 	logger.info(f"Creating schema seed with {len(schema_seqids)} loci in {config.output_directory}")
-	schema_files = create_schema_structure(loci_representatives, config.output_directory, config.schema_name)
+	schema_directory = create_schema_structure(loci_representatives, config.output_directory, config.schema_name)
 
-	return [schema_files, temp_directory]
+	return schema_directory, temp_directory
 
 
 def main(config):
@@ -483,24 +431,24 @@ def main(config):
 	"""
 	# Sort paths to FASTA files
 	config.input_path = im.sort_iterable(config.input_path, sort_key=lambda x: x.lower())
-	results = create_schema_seed(config)
+	schema_directory, temp_directory = create_schema_seed(config)
 
 	# Copy Pyrodigal Training File (PTF) to schema directory
-	schema_dir = os.path.join(config.output_directory, config.schema_name)
 	if config.gene_predictor == "pyrodigal" and config.validated_gene_prediction_options.pyrodigal_training_file is not None:
-		fo.copy_file(config.validated_gene_prediction_options.pyrodigal_training_file, schema_dir)
-		logger.info(f"Copied Pyrodigal training file to {schema_dir}")
+		fo.copy_file(config.validated_gene_prediction_options.pyrodigal_training_file, schema_directory)
+		logger.info(f"Copied Pyrodigal training file to {schema_directory}")
+
+	# Create file with loci mode values
+	cf.compute_loci_modes(schema_directory)
 
 	# Write schema config file
-	schema_config = cf.write_schema_config(config, gct.__version__, schema_dir)
+	schema_config = cf.write_schema_config(config, gct.__version__, schema_directory)
 	logger.info(f"Wrote schema config values to {schema_config[1]}")
 
 	# Create the file with the list of genes/loci
-	cf.write_gene_list(schema_dir)
-	logger.info(f"Wrote list of loci to {os.path.join(schema_dir, gct.GENE_LIST_BASENAME)}")
+	cf.write_gene_list(schema_directory)
+	logger.info(f"Wrote list of loci to {os.path.join(schema_directory, gct.GENE_LIST_BASENAME)}")
 
 	# Remove temporary files
 	if config.no_cleanup is False:
-		exists = fo.delete_directory(results[1])
-
-	return len(results[0])
+		exists = fo.delete_directory(temp_directory)

@@ -243,7 +243,7 @@ class AlleleCallValidator(BaseModel):
 	@model_validator(mode="after")
 	def check_ns_config(self):
 		ns_config = fo.join_paths(self.schema_directory, [gct.NS_CONFIG_BASENAME])
-		if fo.is_file(ns_config)[0]:
+		if fo.is_file(ns_config):
 			self.ns_config = True
 
 		return self

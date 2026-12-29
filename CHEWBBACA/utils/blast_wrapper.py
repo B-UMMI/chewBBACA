@@ -12,14 +12,49 @@ Code documentation
 """
 
 
-import sys
 import re
+import sys
 import subprocess
+
+from loguru import logger
 
 try:
 	import global_constants as gct
+	import global_validation as gval
 except ModuleNotFoundError:
 	from CHEWBBACA import global_constants as gct
+	from CHEWBBACA import global_validation as gval
+
+
+def make_diamond_db(input_fasta, output_path):
+	""""""
+	makedb_cmd = ["diamond", "makedb", "--in", input_fasta, "-d", output_path]
+
+	makedb_process = subprocess.Popen(makedb_cmd,
+	                                  stdout=subprocess.PIPE,
+									  stderr=subprocess.PIPE)
+
+	stdout, stderr = makedb_process.communicate()
+
+	return stdout, stderr
+
+
+def run_diamond(query_fasta, diamond_db, output_file, threads):
+	""""""
+	# Do not add "--iterate" as it may considerably reduce sensitivity, especially to determine self-alignments 
+	diamond_args = ["diamond", "blastp", "--query", query_fasta, "--db", diamond_db,
+	                "--outfmt"] + gct.DIAMOND_DEFAULT_OUTFMT + ["--out", output_file,
+					"--index-chunks", "1", "--block-size", "0.5", "--very-sensitive",
+					"--masking", "none", "--threads", str(threads)]
+
+	proc = subprocess.Popen(diamond_args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+	stdout, stderr = proc.communicate()
+
+	if proc.returncode != 0:
+		logger.error(f"Failed to run DIAMOND to align {query_fasta} against {diamond_db}.\nDIAMOND returned the following info:\n{stderr}")
+		raise gval.DiamondError
+
+	return [stdout, stderr]
 
 
 def make_blast_db(makeblastdb_path, input_fasta, output_path, db_type):

@@ -14,8 +14,10 @@ Code documentation
 
 import os
 import re
+import sys
 import csv
 import math
+import binascii
 from collections import Counter
 
 import sqlite3
@@ -33,145 +35,6 @@ from CHEWBBACA.utils import (blast_wrapper as bw,
 								sequence_manipulation as sm,
 								iterables_manipulation as im,
 								multiprocessing_operations as mo)
-
-
-def compute_loci_modes(loci_files, output_file):
-	"""Determine the allele size mode for a set of loci.
-
-	Parameters
-	----------
-	loci_files : list
-		List with the full paths to loci FASTA files.
-	output_file : str
-		Path to the output file created to store the allele size mode
-		values (created with the Pickle module).
-
-	Returns
-	-------
-	loci_modes : str
-		Path to the output file with the allele size mode values (a
-		dictionary with loci identifiers as keys and the allele size
-		mode and the list of allele sizes as values).
-	"""
-	loci_modes = {}
-	for file in loci_files:
-		locus_id = fo.file_basename(file, False)
-		allele_sizes = list(fao.sequence_lengths(file).values())
-		# Select first if there are several values with same frequency
-		loci_modes[locus_id] = [sm.determine_mode(allele_sizes)[0], allele_sizes]
-
-	fo.pickle_dumper(loci_modes, output_file)
-
-	return loci_modes
-
-
-def create_hash_table(fasta_files, output_file, translation_table):
-	"""Create a hash table with allele hashes mapped to allele identifiers.
-
-	Parameters
-	----------
-	fasta_files : list
-		List with paths to loci FASTA files.
-	output_file : str
-		Path to the output file.
-	translation_table : int
-		Genetic code used to translate the alleles if the hashes should be
-		determined based on the aminoacid sequences. Will use the DNA
-		sequences if this argument is not provided.
-
-	Returns
-	-------
-	output_file : str
-		Path to the output file (a dictionary with allele hashes as keys
-		and the locus integer index and allele identifier as values is
-		saved with the Pickle module).
-	"""
-	hashtable = {}
-	for file in fasta_files:
-		locus_index = file[1]
-		alleles = [(rec.id, str(rec.seq))
-				   for rec in fao.sequence_generator(file[0])]
-		if translation_table is not None:
-			alleles = [(rec[0], str(sm.translate_sequence(rec[1], translation_table)))
-					   for rec in alleles]
-
-		for record in alleles:
-			# Needs to be string because of '*' added to schemas from Chewie-NS
-			allele_id = record[0].split('_')[-1]
-			allele_hash = im.hash_sequence(record[1])
-			hashtable.setdefault(allele_hash, []).append((locus_index, allele_id))
-
-	fo.pickle_dumper(hashtable, output_file)
-
-	return output_file
-
-
-def precompute_hash_tables(output_directory, loci_files, translation_table,
-						   cpu_cores, max_sequences=ct.HASH_TABLE_MAXIMUM_ALLELES):
-	"""Create allele and translated allele hash tables.
-
-	Parameters
-	----------
-	output_directory : str
-		Path to the output directory.
-	loci_files : list
-		List with paths to loci FASTA files.
-	translation_table : int
-		Genetic code used to translate the alleles if the hashes should be
-		determined based on the aminoacid sequences. Will use the DNA
-		sequences if this argument is not provided.
-	cpu_cores : int
-		Number of CPU cores used to compute the hash tables.
-	max_sequences : int
-		Maximum number of sequences per hash table.
-
-	Returns
-	-------
-	hash_tables : list
-		List with the paths for the files that contain the hash tables (
-		files are created in the output diretory with the Pickle module).
-	"""
-	input_groups = []
-	current_group = []
-	total_alleles = 0
-	for file in loci_files:
-		# Count number of sequences per file
-		num_alleles = fao.count_sequences(file)
-		# Increment total sequences and reset if it reaches limit
-		total_alleles += num_alleles
-		current_group.append((file, loci_files.index(file)))
-		if total_alleles >= max_sequences or file == loci_files[-1]:
-			input_groups.append(current_group)
-			current_group = []
-			total_alleles = 0
-
-	hash_tables = []
-	# Create inputs to parallelize hash table creation
-	# Hash tables for DNA sequences
-	output_files = [fo.join_paths(output_directory, [f"{'DNAtable'}{i+1}"])
-					for i, g in enumerate(input_groups)]
-
-	inputs = [[g, output_files[i], None, create_hash_table]
-			  for i, g in enumerate(input_groups)]
-
-	dna_tables = mo.map_async_parallelizer(inputs,
-										   mo.function_helper,
-										   cpu_cores)
-	hash_tables.append(dna_tables)
-
-	# Hash tables for translated alleles
-	output_files = [fo.join_paths(output_directory, [f"{'PROTEINtable'}{i+1}"])
-					for i, g in enumerate(input_groups)]
-
-	inputs = [[g, output_files[i], translation_table, create_hash_table]
-			  for i, g in enumerate(input_groups)]
-
-	protein_tables = mo.map_async_parallelizer(inputs,
-											   mo.function_helper,
-											   cpu_cores)
-	hash_tables.append(protein_tables)
-
-	return hash_tables
 
 
 def update_hash_tables(loci_files, loci_to_call, translation_table, pre_computed_dir):
@@ -250,64 +113,6 @@ def update_hash_tables(loci_files, loci_to_call, translation_table, pre_computed
 	return len(novel_dna_hashes)
 
 
-def update_classification(genome_id, locus_results, match_info):
-	"""Update locus classification for an input.
-
-	Parameters
-	----------
-	genome_id : int
-		Integer identifier attributed to the input.
-	locus_results : dict
-		Dictionary with the matches found for the locus
-		in the inputs.
-	match_info : list
-		List with information about the match found for
-		the locus.
-
-	Returns
-	-------
-	locus_results : dict
-		Updated results.
-	"""
-	# Add data about match
-	locus_results.setdefault(genome_id, [match_info[3]]).append(match_info)
-
-	# Get all classifications
-	classes_list = [c[3] for c in locus_results[genome_id][1:]]
-	# Evaluate classification for genomes with multiple matches
-	if len(classes_list) > 1:
-		classes_counts = Counter(classes_list)
-		# Multiple matches, single class
-		if len(classes_counts) == 1:
-			if 'EXC' in classes_counts:
-				locus_results[genome_id][0] = 'NIPHEM'
-			# Multiple INF, ASM, ALM, etc classes are classified as NIPH
-			else:
-				locus_results[genome_id][0] = 'NIPH'
-		# Multiple matches and classes
-		elif len(classes_counts) > 1:
-			# Inputs that include both EXC and INF are classified as NIPH
-			if 'EXC' in classes_counts and 'INF' in classes_counts:
-				locus_results[genome_id][0] = 'NIPH'
-			# Any class plus PLOT3, PLOT5 or LOTSC are classified as NIPH
-			elif any([c in ['PLOT3', 'PLOT5', 'LOTSC'] for c in classes_counts]) is True:
-				locus_results[genome_id][0] = 'NIPH'
-			# EXC or INF with ASM/ALM
-			elif 'EXC' in classes_counts or 'INF' in classes_counts:
-				match_count = classes_counts.get('EXC', classes_counts['INF'])
-				# Single EXC or INF classified as EXC or INF even if there are ASM/ALM
-				if match_count == 1:
-					locus_results[genome_id][0] = 'EXC' if 'EXC' in classes_counts else 'INF'
-				# Multiple EXC or INF classified as NIPH
-				else:
-					locus_results[genome_id][0] = 'NIPH'
-			# Multiple ASM and ALM are classified as NIPH
-			else:
-				locus_results[genome_id][0] = 'NIPH'
-
-	return locus_results
-
-
 def count_global_classifications(classification_files, classification_labels):
 	"""Determine counts for each classification type.
 
@@ -345,219 +150,6 @@ def count_global_classifications(classification_files, classification_labels):
 										  if k not in classification_counts}))
 
 	return [classification_counts, total_cds]
-
-
-def dna_exact_matches(table_file, cds_hashtable, loci_files, classification_files):
-	"""Find exact matches at DNA level.
-
-	Parameters
-	----------
-	table_file : str
-		Path to the file with the pre-computed SHA-256 hashes for the
-		alleles in the schema.
-	cds_hashtable : dict
-		Dictionary with SHA-256 hashes for distinct DNA sequences
-		extracted from the inputs and lists of genome integer
-		identifiers enconded with the polyline algorithm as values.
-	loci_files : dict
-		Dictionary with the loci integer identifiers as keys and the
-		paths to the loci FASTA files as values.
-	classification_files : dict
-		Dictionary with the paths to the loci FASTA files as keys and
-		the paths to the files with classification results as values.
-
-	Returns
-	-------
-	matched_seqids : list
-		Sequence identifiers of the distinct CDSs that matched
-		alleles in the schema.
-	total_matches : int
-		Total number of exact matches.
-	distinct_seqids_total : int
-		Total number of distinct CDSs that matched alleles in
-		the schema
-	"""
-	hashes_table = fo.pickle_loader(table_file)
-	matches = set(hashes_table.keys()).intersection(set(cds_hashtable.keys()))
-	matches_data = {m: hashes_table[m] for m in matches}
-	# Sort based on locus integer identifier
-	sorted_matches = sorted(list(matches_data.items()), key=lambda x: x[1][0][0])
-	# Group matches per locus
-	loci_matches = {}
-	for match in sorted_matches:
-		# Only get information about the first locus that contains alleles
-		# Does not get additional info if allele is present in several loci
-		loci_matches.setdefault(match[1][0][0], []).append((match[0], match[1][0][1]))
-
-	loci_matches = {loci_files[k]: v for k, v in loci_matches.items() if k in loci_files}
-
-	total_matches = 0
-	matched_seqids = []
-	distinct_seqids_total = 0
-	for g, results in loci_matches.items():
-		locus_file = classification_files[g]
-		locus_classifications = fo.pickle_loader(locus_file)
-
-		locus_seqids = []
-		locus_total_matches = 0
-		for r in results:
-			# Decode list of inputs that contain allele
-			matched_inputs = im.polyline_decoding(cds_hashtable[r[0]][1])
-			# Get seqid chosen as representative during sequence deduplication
-			representative_seqid = cds_hashtable[r[0]][0]
-			match_data = (r[1], representative_seqid, r[0], "EXC", 1.0)
-			# Classify as exact matches
-			# Skip first value in list, it is the protein identifier
-			for gid in matched_inputs[1:]:
-				locus_classifications = update_classification(gid, locus_classifications, match_data)
-
-			locus_total_matches += len(matched_inputs[1:])
-			# Store representative id for the sequences
-			locus_seqids.append(representative_seqid)
-
-		# Save updated classifications
-		fo.pickle_dumper(locus_classifications, locus_file)
-		# Extend list of matched seqids
-		matched_seqids.extend(locus_seqids)
-		# Increment number of distinct CDSs
-		distinct_seqids_total += len(locus_seqids)
-		# Increment total number of CDSs
-		total_matches += locus_total_matches
-
-	return [matched_seqids, total_matches, distinct_seqids_total]
-
-
-def protein_exact_matches(table_file, translated_hashtable, loci_files,
-						  classification_files, distinct_cds_index,
-						  cds_hashtable, previous_hashes):
-	"""Find exact matches at protein level.
-
-	Parameters
-	----------
-	table_file : str
-		Path to the file with the pre-computed SHA-256 hashes for the
-		alleles in the schema.
-	translated_hashtable : dict
-		Dictionary with SHA-256 hashes for distinct protein sequences
-		extracted from the inputs and lists of sequence identifiers
-		enconded with the polyline algorithm as values.
-	loci_files : dict
-		Dictionary with the loci integer identifiers as keys and the
-		paths to the loci FASTA files as values.
-	classification_files : dict
-		Dictionary with the paths to the loci FASTA files as keys and
-		the paths to the files with classification results as values.
-	input_ids : dict
-		Dictionary with input integer identifiers as keys
-		and input sequence identifiers as values.
-	distinct_cds_index : Bio.File._IndexedSeqFileDict
-		Biopython index for the Fasta file with distinct CDSs.
-	cds_hashtable : dict
-		Dictionary with SHA-256 hashes for distinct DNA sequences
-		extracted from the inputs and lists of genome integer
-		identifiers enconded with the polyline algorithm as values.
-	previous_hashes : set
-		Set of protein hashes that were matched in the previous
-		function calls.
-
-	Returns
-	-------
-	matched_seqids : list
-		Sequence identifiers of the distinct CDSs that matched.
-	distinct_seqids_total : int
-		Total number of distinct CDSs that matched.
-	total_matches : int
-		Total number of CDSs that matched.
-	distinct_protids_total : int
-		Total number of distinct protids that matched.
-	inferred_lengths : dict
-		Dictionary with loci identifiers as keys and lists with
-		the size of newly inferred alleles as values. Used to
-		update the loci mode values.
-	previous_hashes : set
-		Set of protein hashes that were matched in the previous
-		function calls and in the current call.
-	"""
-	hashes_table = fo.pickle_loader(table_file)
-	common = set(hashes_table.keys()).intersection(set(translated_hashtable.keys()))
-	common_data = {c: hashes_table[c] for c in common}
-	sorted_common = sorted(list(common_data.items()), key=lambda x: x[1][0][0])
-	# Group matches by locus
-	loci_matches = {}
-	for r in sorted_common:
-		# Only gets information about the first locus and first match
-		# Does not get additional info if translated allele matches multiple
-		# alleles in a single locus or multiple alleles in different loci
-		loci_matches.setdefault(r[1][0][0], []).append((r[0], r[1][0][1]))
-
-	loci_matches = {loci_files[k]: v for k, v in loci_matches.items() if k in loci_files}
-
-	# Total number of matches
-	total_matches = 0
-	matched_seqids = []
-	# Total number of distinct seqids matched
-	distinct_seqids_total = 0
-	# Total number of distinct protids matched
-	distinct_protids_total = 0
-	inferred_lengths = {}
-	for g, results in loci_matches.items():
-		locus_file = classification_files[g]
-		locus_classifications = fo.pickle_loader(locus_file)
-		# Total locus matches
-		locus_total_matches = 0
-		# List of distinct seqids matched
-		locus_distinct_seqids = []
-		# Total number of distinct protids matched
-		locus_distinct_protids_total = 0
-		# Set of CDS hashes that matched
-		locus_matched_cds_hashes = set()
-		# Store length of new alleles to update mode value
-		locus_inferred_lengths = []
-		for r in results:
-			# Do not proceed if the protein hash was in another pre-computed table
-			if r[0] in translated_hashtable and r[0] not in previous_hashes:
-				# Get protids for distinct DNA CDSs
-				matched_protids = im.decompress_string_list(translated_hashtable[r[0]])
-				locus_distinct_seqids.extend(matched_protids)
-				locus_distinct_protids_total += 1
-				# For each distinct CDS that codes for the protein
-				for m in matched_protids:
-					cds = str(distinct_cds_index.get(m).seq)
-					cds_hash = im.hash_sequence(cds)
-					# Get IDs of genomes that contain the CDS
-					matched_inputs = im.polyline_decoding(cds_hashtable[cds_hash][1])
-					locus_total_matches += len(matched_inputs)-1
-					# For each genome ID that contains the CDS
-					for gid in matched_inputs[1:]:
-						# First time seeing CDS
-						if cds_hash not in locus_matched_cds_hashes:
-							current_class = 'INF'
-							locus_matched_cds_hashes.add(cds_hash)
-							locus_inferred_lengths.append(len(cds))
-						else:
-							current_class = 'EXC'
-						# For protein exact matches, the seqid of the translated allele,
-						# the seqid of the protein chosen as representative during sequence deduplication,
-						match_data = (r[1], m, cds_hash, current_class, 1.0)
-						locus_classifications = update_classification(gid, locus_classifications,
-																	  match_data)
-
-		# Save updated results for locus
-		fo.pickle_dumper(locus_classifications, locus_file)
-		matched_seqids.extend(locus_distinct_seqids)
-		distinct_seqids_total += len(locus_distinct_seqids)
-		total_matches += locus_total_matches
-		distinct_protids_total += locus_distinct_protids_total
-		# Update locus mode
-		if len(locus_inferred_lengths) > 0:
-			locus_id = fo.file_basename(g, False)
-			inferred_lengths[locus_id] = locus_inferred_lengths
-
-	# Save hashes to avoid classifying a protein hash that is in multiple PROTEINtables
-	previous_hashes = previous_hashes.union(common)
-
-	return [matched_seqids, distinct_seqids_total, total_matches,
-			distinct_protids_total, inferred_lengths, previous_hashes]
 
 
 def contig_position_classification(representative_length, representative_leftmost_pos,
@@ -1943,7 +1535,7 @@ def fetch_sqldb_data(database_path, value_pairs, index_columns):
 	return matching_rows
 
 
-def allele_calling(config, loci_to_call, temp_directory, pre_computed_dir, loci_modes, loci_finder):
+def allele_calling(config, loci_to_call, temp_directory, loci_finder):
 	"""Perform allele calling for a set of inputs.
 
 	Parameters
@@ -2098,58 +1690,24 @@ def allele_calling(config, loci_to_call, temp_directory, pre_computed_dir, loci_
 	cds_counts = {unique_to_int[k]: v for k, v in cds_counts.items() if k in unique_to_int}
 	template_dict["cds_counts"] = cds_counts
 
-	# Concatenate subgroups of FASTA files before deduplication
-	num_chunks = 20 if config.cpu_cores <= 20 else config.cpu_cores
-	concatenation_inputs = im.divide_list_into_n_chunks(cds_fastas, num_chunks)
-	concatenation_dir = fo.join_paths(temp_directory, ["1_concatenated_inputs"])
-	fo.create_directory(concatenation_dir)
-	file_index = 1
-	cds_files = []
-	for group in concatenation_inputs:
-		output_file = fo.join_paths(concatenation_dir, [f"cds_{file_index}.fasta"])
-		fo.concatenate_files(group, output_file)
-		cds_files.append(output_file)
-		file_index += 1
-
+	# DNA deduplication
+	logger.info("Identifying distinct dna sequences...")
 	# Create directory to store files from pre-process steps
-	preprocess_dir = fo.join_paths(temp_directory, ["1_cds_preprocess"])
-	fo.create_directory(preprocess_dir)
+	dna_deduplication_dir = fo.join_paths(temp_directory, ["1_dna_deduplication"])
+	fo.create_directory(dna_deduplication_dir)
+	logger.info(f"Saving results of DNA deduplication to {dna_deduplication_dir}")
+	# Deduplicate predicted CDSs
+	distinct_dna_file = fo.join_paths(dna_deduplication_dir, ["distinct_dna.fasta"])
+	distinct_dna_hashtable, duplicates_per_input = cf.deduplicate_predicted_genes(cds_fastas, distinct_dna_file, config.cpu_cores)
+	logger.info(f"Identified {len(distinct_dna_hashtable)} distinct CDSs and excluded {total_cdss-len(distinct_dna_hashtable)} duplicated CDSs.")
+	logger.info(f"FASTA file with the distinct CDS sequences saved to {distinct_dna_file}")
+	# Save hash table with data about distinct CDSs to file
+	distinct_dna_hashtable_file = fo.join_paths(dna_deduplication_dir, ["distinct_dna_hashtable"])
+	fo.pickle_dumper(distinct_dna_hashtable, distinct_dna_hashtable_file)
+	logger.info(f"Pickle file with the hash table containing the data for the distinct CDSs saved to {distinct_dna_hashtable_file}")
 
-	# DNA sequences deduplication step
-	# keep hash of unique sequences and a list with the integer
-	# identifiers of genomes that have those sequences
-	# lists of integers are encoded with polyline algorithm
-	# Create directory to store files from DNA deduplication
-	logger.info("Identifying distinct CDSs...")
-	dna_dedup_dir = fo.join_paths(preprocess_dir, ["cds_deduplication"])
-	fo.create_directory(dna_dedup_dir)
-	# Start by identifying the distinct set of sequences per concatenated FASTA file
-	distinct_hashes_outfiles = [fo.join_paths(dna_dedup_dir, [f"distinct_{str(i+1)}"]) for i, file in enumerate(cds_files)]
-	distinct_sequences_outfiles = [fo.join_paths(dna_dedup_dir, [f"distinct_{str(i+1)}.fasta"]) for i, file in enumerate(cds_files)]
-	dedup_inputs = im.aggregate_iterables([cds_files, distinct_hashes_outfiles, distinct_sequences_outfiles])
-	dedup_inputs = im.multiprocessing_inputs(dedup_inputs, [unique_to_int], sm.determine_distinct_updated)
-	dedup_results = mo.map_async_parallelizer(dedup_inputs, mo.function_helper, config.cpu_cores)
-
-	# Delete concatenated files to release disk space
-	fo.delete_directory(concatenation_dir)
-
-	# Merge the deduplication results and retain only the list of representative seqids
-	dna_distinct_htable, distinct_seqids, repeated = cf.merge_dna_dedup(distinct_hashes_outfiles)
-	fo.remove_files(distinct_hashes_outfiles)
-
-	# Concatenate Fasta files from parallel processes
-	merge_fasta = fo.join_paths(dna_dedup_dir, ["concat.fasta"])
-	merge_fasta = fo.concatenate_files(distinct_sequences_outfiles, merge_fasta)
-	# Create index for concatenated Fasta and get representative sequences
-	merge_fasta_index = fao.index_fasta(merge_fasta)
-	distinct_file = fo.join_paths(dna_dedup_dir, ["distinct.fasta"])
-	fao.get_sequences_by_id(merge_fasta_index, distinct_seqids, distinct_file, 50000)
-	fo.remove_files(distinct_sequences_outfiles+[merge_fasta])
-
-	logger.info(f"Identified {len(distinct_seqids)} distinct CDSs and excluded {repeated} duplicated CDSs.")
-
-	template_dict["dna_fasta"] = distinct_file
-	template_dict["dna_hashtable"] = dna_distinct_htable
+	template_dict["dna_fasta"] = distinct_dna_file
+	template_dict["dna_hashtable"] = distinct_dna_hashtable
 
 	# Get mapping between locus file path and locus identifier
 	loci_basenames = im.mapping_function(config.loci_list[0][1], fo.file_basename, [False])
@@ -2158,217 +1716,201 @@ def allele_calling(config, loci_to_call, temp_directory, pre_computed_dir, loci_
 	classification_dir = fo.join_paths(temp_directory, ["classification_files"])
 	fo.create_directory(classification_dir)
 	# Create files with empty dict to store results per locus
-	empty_results = {}
 	classification_files = {}
 	for file in config.loci_list[0][1]:
-		file_path = fo.join_paths(classification_dir, [f"{loci_basenames[file]}_results"])
-		fo.pickle_dumper(empty_results, file_path)
+		file_path = fo.join_paths(classification_dir, [f"{loci_basenames[file]}"])
+		fo.pickle_dumper(dict(), file_path)
 		classification_files[file] = file_path
 
 	# CDS exact matching
-	matched_seqids = []
-	total_matches = 0
-	distinct_seqids_count = 0
-	logger.info("Searching for CDS exact matches...")
-	# List files in pre-computed directory
-	dna_tables = fo.listdir(pre_computed_dir, full_path=True)
-	dna_tables = fo.filter_by_substring(dna_tables, ["DNAtable"])
-	for file in dna_tables:
-		dna_matches = dna_exact_matches(file,
-										dna_distinct_htable,
-										im.invert_dictionary(loci_to_call),
-										classification_files)
-		# Might have duplicate IDs
-		matched_seqids.extend(dna_matches[0])
-		total_matches += dna_matches[1]
-		distinct_seqids_count += dna_matches[2]
+	logger.info("Searching for exact matches at the DNA level...")
+	allele_db = fo.join_paths(config.schema_directory, [gct.ALLELE_DB_BASENAME])
+	total_matches, distinct_matches, matched_digests = cf.find_dna_exact_matches(
+		allele_db,
+		distinct_dna_hashtable,
+		duplicates_per_input,
+		im.invert_dictionary(loci_to_call),
+		classification_files,
+		config.cpu_cores)
 
-	logger.info(f"Found {total_matches} exact matches ({distinct_seqids_count} distinct schema alleles).")
+	logger.info(f"Found {total_matches} exact matches ({distinct_matches} distinct schema alleles).")
 
 	# Save list of seqids that matched
-	dna_exact_outdir = fo.join_paths(preprocess_dir, ["cds_exact_matching"])
-	fo.create_directory(dna_exact_outdir)
-	dna_exact_outfile = fo.join_paths(dna_exact_outdir, ["cds_exact_matches.txt"])
-	fo.write_lines(matched_seqids, dna_exact_outfile)
+	# dna_exact_outdir = fo.join_paths(preprocess_dir, ["cds_exact_matching"])
+	# fo.create_directory(dna_exact_outdir)
+	# dna_exact_outfile = fo.join_paths(dna_exact_outdir, ["cds_exact_matches.txt"])
+	# fo.write_lines(matched_seqids, dna_exact_outfile)
 
-	# Get seqids for unclassified sequences
-	# Exclude seqids that matched from distinct seqids
-	unclassified_seqids = im.filter_list(distinct_seqids, matched_seqids)
+	# Get digests for unclassified sequences
+	# Exclude digests that matched from set of hashtable digests
+	unclassified_digests = set(distinct_dna_hashtable.keys()) - matched_digests
 
-	logger.info(f"Unclassified CDSs: {len(unclassified_seqids)}")
+	logger.info(f"Unclassified CDSs: {len(unclassified_digests)}")
 
 	# User only wants to determine exact matches or all sequences were classified
-	if config.execution_mode == 1 or len(unclassified_seqids) == 0:
+	if config.execution_mode == 1 or len(unclassified_digests) == 0:
 		template_dict["classification_files"] = classification_files
 		template_dict["protein_fasta"] = distinct_file
-		template_dict["unclassified_ids"] = unclassified_seqids
+		template_dict["unclassified_ids"] = unclassified_digests
 		template_dict["representatives"] = {}
 
 		return template_dict
 
 	# Index FASTA file with distinct DNA sequences
-	dna_index = fao.index_fasta(distinct_file)
+	dna_index_file = fao.index_fasta_ondisk(distinct_dna_file)
+	# Create FASTA file with the remaining unclassified CDSs
+	distinct_minus_dnaexact_file = fo.join_paths(dna_deduplication_dir, ["distinct_minus_dnaexact.fasta"])
+	cf.subset_fasta(dna_index_file, distinct_minus_dnaexact_file, unclassified_digests, config.cpu_cores)
 
-	# Translate CDSs
-	# Create directory to store translation results
-	cds_translation_dir = fo.join_paths(preprocess_dir, ["cds_translation"])
-	fo.create_directory(cds_translation_dir)
-	logger.info(f"Translating {len(unclassified_seqids)} CDSs...")
-	# This step excludes small sequences
-	ts_results = cf.translate_sequences(unclassified_seqids, distinct_file,
-										cds_translation_dir,
-										config.translation_table,
-										config.minimum_length,
-										config.cpu_cores)
+	# Distinct CDS translation
+	logger.info(f"Translating {len(unclassified_digests)} distinct CDSs...")
+	dna_translation_dir = fo.join_paths(temp_directory, ["2_dna_translation"])
+	fo.create_directory(dna_translation_dir)
+	logger.info(f"Saving results of DNA translation to {dna_translation_dir}")
+	protein_file = fo.join_paths(dna_translation_dir, ["translated.fasta"])
+	invalid_records, total_trecords, total_irecords = cf.translate_fasta(distinct_minus_dnaexact_file, protein_file, config.translation_table, config.minimum_length, config.cpu_cores, 8)
+	logger.info(f"Saved {total_trecords} translated distinct CDSs to {protein_file}")
+	logger.info(f"{total_irecords} distinct CDSs were excluded during translation.")
 
-	protein_file, ut_seqids, ut_lines = ts_results
-	logger.info(f"{len(ut_seqids)} CDSs could not be translated.")
+	# Create files with the list of excluded CDSs and number of excluded CDSs per input genome
+	invalid_count = {}
+	invalid_alleles = []
+	for k, v in invalid_records.items():
+		logger.info(f"{len(v)} had {k}.")
+		invalid_seqids = [(distinct_dna_hashtable[binascii.unhexlify(i)][0]).decode() for i in v]
+		for seqid in invalid_seqids:
+			gid = seqid.split("|")[0]
+			if gid in invalid_count:
+				invalid_count[gid] += 1
+			else:
+				invalid_count[gid] = 0
+			invalid_alleles.append(f"{seqid}: {k}")
 
-	# Create file with list of invalid CDSs
-	invalid_file = fo.join_paths(temp_directory, [gct.INVALID_CDS_BASENAME])
-	invalid_alleles = im.join_list(im.sort_iterable(ut_lines), "\n")
-	fo.write_to_file(invalid_alleles, invalid_file, "w", "\n")
-
-	# Count the number of invalid CDSs per input
-	invalid_counts = count_invalid([unique_to_int, int_to_unique], ut_seqids, dna_index, dna_distinct_htable)
-	template_dict["invalid_alleles"] = [invalid_file, invalid_counts]
-	logger.info(f"Unclassified CDSs: {len(unclassified_seqids)-len(ut_seqids)}")
+	# Write file with the list of excluded CDSs
+	invalid_alleles_file = fo.join_paths(config.output_directory, [gct.INVALID_CDS_BASENAME])
+	invalid_alleles_outtext = im.join_list(invalid_alleles, "\n")
+	fo.write_to_file(invalid_alleles_outtext, invalid_alleles_file, "w", "\n")
+	logger.info(f"Wrote list of distinct CDSs excluded during translation to {invalid_alleles_file}")
+	# Write file with the number of excluded CDSs per input genome
+	invalid_gid_counts_file = fo.join_paths(config.output_directory, [gct.INVALID_GENOME_COUNTS_BASENAME])
+	invalid_gid_counts_outlines = [f"{gid}\t{total}" for gid, total in invalid_count.items()]
+	invalid_gid_counts_outtext = im.join_list(["\t".join(gct.INVALID_GENOME_COUNTS_HEADER)]+invalid_gid_counts_outlines, "\n")
+	fo.write_to_file(invalid_gid_counts_outtext, invalid_gid_counts_file, "w", "\n")
+	logger.info(f"Wrote TSV file with the number of excluded CDSs per input genome to {invalid_gid_counts_file}")
 
 	# All sequences were excluded during translation
-	if len(unclassified_seqids)-len(ut_seqids) == 0:
+	if len(unclassified_digests) - total_irecords == 0:
 		template_dict["classification_files"] = classification_files
 		template_dict["protein_fasta"] = distinct_file
-		template_dict["unclassified_ids"] = unclassified_seqids
+		template_dict["unclassified_ids"] = unclassified_digests
 		template_dict["representatives"] = {}
 
 		return template_dict
 
-	# Protein deduplication step
-	# Create directory to store files from protein deduplication
-	protein_dedup_dir = fo.join_paths(preprocess_dir, ["protein_deduplication"])
-	fo.create_directory(protein_dedup_dir)
+	# Protein deduplication
 	logger.info("Identifying distinct proteins...")
-	distinct_hashes_outfile = fo.join_paths(protein_dedup_dir, [f"distinct_proteins"])
-	representative_pfasta = fo.join_paths(protein_dedup_dir, [f"distinct_proteins.fasta"])
-	representative_pseqids = sm.determine_distinct_updated(protein_file, distinct_hashes_outfile, representative_pfasta, unique_to_int, return_repids=True, full_ids=True)
-	distinct_pseqids = fo.pickle_loader(distinct_hashes_outfile)
-	logger.info(f"Identified {len(representative_pseqids)} distinct proteins and excluded {(len(unclassified_seqids)-len(ut_seqids))-len(representative_pseqids)} duplicated proteins.")
+	# Create directory to store files from protein deduplication
+	protein_deduplication_dir = fo.join_paths(temp_directory, ["3_protein_deduplication"])
+	fo.create_directory(protein_deduplication_dir)
+	logger.info(f"Saving results of protein deduplication to {protein_deduplication_dir}")
+	# Deduplicate translated CDSs
+	distinct_protein_file = fo.join_paths(protein_deduplication_dir, ["distinct_proteins.fasta"])
+	distinct_proteins_hashtable = cf.deduplicate_proteins(protein_file, distinct_protein_file, 16, config.cpu_cores, 8)
+	logger.info(f"Identified {len(distinct_proteins_hashtable)} distinct proteins and excluded {len(unclassified_digests)-len(distinct_proteins_hashtable)} duplicated proteins.")
+	logger.info(f"FASTA file with the distinct protein sequences saved to {distinct_protein_file}")
+	distinct_proteins_hashtable_file = fo.join_paths(protein_deduplication_dir, ["distinct_proteins_hashtable"])
+	fo.pickle_dumper(distinct_proteins_hashtable, distinct_proteins_hashtable_file)
+	logger.info(f"Pickle file with the hash table containing the data for the distinct proteins saved to {distinct_proteins_hashtable_file}")
 
-	template_dict["protein_hashtable"] = distinct_pseqids
+	template_dict["protein_hashtable"] = distinct_proteins_hashtable
 
-	# Identify exact matches at protein level
-	# Exact matches at protein level are novel alleles
-	total_matches = 0
-	distinct_seqids_count = 0
-	distinct_protids = 0
-	matched_seqids = []
-	previous_hashes = set()
-	logger.info("Searching for Protein exact matches...")
-	# List files in pre-computed dir
-	protein_tables = fo.listdir(pre_computed_dir, full_path=True)
-	protein_tables = fo.filter_by_substring(protein_tables, ["PROTEINtable"])
-	for file in protein_tables:
-		protein_matches = protein_exact_matches(file,
-												distinct_pseqids,
-												im.invert_dictionary(loci_to_call),
-												classification_files,
-												dna_index,
-												dna_distinct_htable,
-												previous_hashes)
+	logger.info("Searching for exact matches at the protein level...")
+	total_matches, distinct_matches, distinct_pmatches, matched_digests = cf.find_protein_exact_matches(
+		allele_db,
+		distinct_proteins_hashtable,
+		distinct_dna_hashtable,
+		duplicates_per_input,
+		im.invert_dictionary(loci_to_call),
+		classification_files,
+		config.cpu_cores)
 
-		matched_seqids.extend(protein_matches[0])
-		distinct_seqids_count += protein_matches[1]
-		total_matches += protein_matches[2]
-		distinct_protids += protein_matches[3]
-		# Update locus mode
-		if len(protein_matches[4]) > 0:
-			for k, v in protein_matches[4].items():
-				loci_modes[k][1].extend(v)
-				loci_modes[k][0] = sm.determine_mode(loci_modes[k][1])[0]
-		# Save protein hashes that were already processed
-		# Different hash tables may contain the same hash because
-		# different CDSs may encode the same protein
-		previous_hashes = protein_matches[5]
+	logger.info(f"Found {total_matches} exact matches ({distinct_matches} distinct schema alleles and {distinct_pmatches} proteins).")
 
-	logger.info(f"Found {distinct_protids} exact matches ({distinct_seqids_count} distinct CDSs, {total_matches} total CDSs).")
+	# Get digests for unclassified proteins
+	# Exclude digests that matched from set of hashtable digests
+	unclassified_digests = set(distinct_proteins_hashtable.keys()) - matched_digests
 
-	# Save list of seqids that matched
-	protein_exact_outdir = fo.join_paths(preprocess_dir, ["protein_exact_matching"])
-	fo.create_directory(protein_exact_outdir)
-	protein_exact_outfile = fo.join_paths(protein_exact_outdir, ["protein_exact_matches.txt"])
-	fo.write_lines(matched_seqids, protein_exact_outfile)
+	logger.info(f"Unclassified proteins: {len(unclassified_digests)}")
 
-	# Create protein file index
-	protein_index = fao.index_fasta(representative_pfasta)
-	# Create Fasta file without the protein that matched
-	unique_pfasta = fo.join_paths(protein_exact_outdir, ["distinct_proteins.fasta"])
-	unclassified_seqids = im.filter_list(representative_pseqids, matched_seqids)
-	total_selected = fao.get_sequences_by_id(protein_index, unclassified_seqids, unique_pfasta)
+	# # Save list of seqids that matched
+	# protein_exact_outdir = fo.join_paths(preprocess_dir, ["protein_exact_matching"])
+	# fo.create_directory(protein_exact_outdir)
+	# protein_exact_outfile = fo.join_paths(protein_exact_outdir, ["protein_exact_matches.txt"])
+	# fo.write_lines(matched_seqids, protein_exact_outfile)
 
-	logger.info(f"Unclassified proteins: {total_selected}")
+	# Index FASTA file with distinct protein sequences
+	protein_index = fao.index_fasta_ondisk(distinct_protein_file)
+	# Create FASTA file with the remaining unclassified proteins
+	distinct_minus_proteinexact_file = fo.join_paths(protein_deduplication_dir, ["distinct_minus_proteinexact.fasta"])
+	cf.subset_fasta(protein_index, distinct_minus_proteinexact_file, unclassified_digests, config.cpu_cores)
 
 	# User only wanted DNA and Protein exact matches or all sequences were classified
-	if config.execution_mode == 2 or len(unclassified_seqids) == 0:
+	if config.execution_mode == 2 or len(unclassified_digests) == 0:
 		template_dict["classification_files"] = classification_files
-		template_dict["protein_fasta"] = unique_pfasta
-		template_dict["unclassified_ids"] = unclassified_seqids
+		template_dict["protein_fasta"] = distinct_minus_proteinexact_file
+		template_dict["unclassified_ids"] = unclassified_digests
 		template_dict["representatives"] = {}
 
 		return template_dict
 
-	# Translate schema representatives
-	logger.info("Translating schema representative alleles...")
-	rep_dir = fo.join_paths(config.schema_directory, ["short"])
-	rep_full_list = fo.listdir(rep_dir, full_path=True)
-	rep_full_list = fo.filter_by_extension(rep_full_list, [".fasta"])[0]
-	reps_protein_dir = fo.join_paths(temp_directory, ["2_translated_representatives"])
-	fo.create_directory(reps_protein_dir)
-	protein_files = mo.parallelize_function(fao.translate_fasta, rep_full_list,
-											[reps_protein_dir, config.translation_table, False],
-											config.cpu_cores)
+#################
+	# Determine self-score for representatives if file is missing
+	self_score_file = fo.join_paths(config.schema_directory, ["short", "self_scores"])
+	if os.path.isfile(self_score_file) is False:
+		# Determine for all loci in the schema, not just the ones being called
+		logger.info("Did not find a file with the self-score for the representative alleles. "
+					"Determining BLASTp self-score for each representative...")
+		# No need to assign more than 2 workers to translate the representative alleles
+		self_score_file = cf.compute_self_scores(config.schema_directory, temp_directory, config.translation_table, 2)
+		logger.info(f"Representative BLASTp self-scores stored in {self_score_file}")
 
-	# Translated representative FASTA files mapped to loci basenames
-	# This should not return any paths as NoneType because all schema files should include only translatable alleles
-	repprot_to_locibase = {file[1]: fo.file_basename(file[1], False).split("_short")[0] for file in protein_files}
-	# Translated representative FASTA files for loci being called
-	repprot_fastas = [k for k, v in repprot_to_locibase.items() if v in loci_basenames.values()]
+	self_scores = fo.pickle_loader(self_score_file)
+
+	print(self_scores, len(self_scores))
+
+	sys.exit()
 
 	# Create directory to store clustering data
 	clustering_dir = fo.join_paths(temp_directory, ["3_clustering"])
 	fo.create_directory(clustering_dir)
 
-	# Define BLASTp, makeblastdb and blastdb_aliastool paths
-	blastp_path = fo.join_paths(config.blast_path, [gct.BLASTP_ALIAS])
-	makeblastdb_path = fo.join_paths(config.blast_path, [gct.MAKEBLASTDB_ALIAS])
-	blastdb_aliastool_path = fo.join_paths(config.blast_path, [gct.BLASTDB_ALIASTOOL_ALIAS])
+	# Translate schema representatives to create minimizer index
+	logger.info("Translating schema representative alleles...")
+	rep_dir = fo.join_paths(config.schema_directory, ["short"])
+	rep_full_list = fo.listdir(rep_dir, full_path=True)
+	rep_full_list = fo.filter_by_extension(rep_full_list, [".fasta"])[0]
+	protein_files = mo.parallelize_function(fao.translate_fasta, rep_full_list,
+											[reps_protein_dir, config.translation_table, False],
+											config.cpu_cores)
 
-	# Concatenate representative FASTA files
-	concat_reps = fo.join_paths(reps_protein_dir, ["loci_to_call_translated_representatives.fasta"])
-	fo.concatenate_files(repprot_fastas, concat_reps)
+	# # Translated representative FASTA files mapped to loci basenames
+	# # This should not return any paths as NoneType because all schema files should include only translatable alleles
+	# repprot_to_locibase = {file[1]: fo.file_basename(file[1], False).split("_short")[0] for file in protein_files}
+	# # Translated representative FASTA files for loci being called
+	# repprot_fastas = [k for k, v in repprot_to_locibase.items() if v in loci_basenames.values()]
 
-	# Determine self-score for representatives if file is missing
-	self_score_file = fo.join_paths(config.schema_directory, ["short", "self_scores"])
-	if os.path.isfile(self_score_file) is False:
-		logger.info("Determining BLASTp self-score for each representative...")
-		# Determine for all loci, not just target loci
-		if len(repprot_to_locibase) > len(repprot_fastas):
-			concat_full_reps = fo.join_paths(reps_protein_dir, ["schema_loci_translated_representatives.fasta"])
-			fo.concatenate_files(list(repprot_to_locibase.keys()), concat_full_reps)
-		else:
-			concat_full_reps = concat_reps
-		self_score_dir = fo.join_paths(reps_protein_dir, ["self_scores"])
-		fo.create_directory(self_score_dir)
-		self_scores = cf.determine_self_scores(concat_full_reps, self_score_dir,
-											   makeblastdb_path, blastp_path,
-											   "prot",
-											   config.cpu_cores,
-											   blastdb_aliastool_path)
-		fo.pickle_dumper(self_scores, self_score_file)
-	else:
-		self_scores = fo.pickle_loader(self_score_file)
-	logger.info(f"Representative BLASTp self-scores stored in {self_score_file}")
+	# # Define BLASTp, makeblastdb and blastdb_aliastool paths
+	# blastp_path = fo.join_paths(config.blast_path, [gct.BLASTP_ALIAS])
+	# makeblastdb_path = fo.join_paths(config.blast_path, [gct.MAKEBLASTDB_ALIAS])
+	# blastdb_aliastool_path = fo.join_paths(config.blast_path, [gct.BLASTDB_ALIASTOOL_ALIAS])
 
-	# Create Kmer index for representatives
+	# # Concatenate representative FASTA files
+	# concat_reps = fo.join_paths(reps_protein_dir, ["loci_to_call_translated_representatives.fasta"])
+	# fo.concatenate_files(repprot_fastas, concat_reps)
+
+#################
+
+	# Create minimizer index for representatives
 	logger.info("Creating minimizer index for representative alleles...")
 	representatives = im.kmer_index(concat_reps, 5)
 	logger.info(f"Created index with {len(representatives)} distinct minimizers for {len(config.loci_list[0][0])} loci.")
@@ -2817,7 +2359,7 @@ def main(config):
 
 	# Create regex object to search for loci identifiers in paths/strings
 	# Sorted by longest ID to avoid matching shorter IDs that are part of longer IDs (e.g. locus1 and locus10)
-	loci_finder = re.compile('|'.join(loci_ids))
+	loci_finder = re.compile("|".join(loci_ids))
 
 	# Create directory to store intermediate files
 	temp_directory = fo.join_paths(config.output_directory, ["temp"])
@@ -2825,32 +2367,28 @@ def main(config):
 	logger.info(f"Intermediate files will be stored in {temp_directory}")
 
 	# Read or compute locus allele size mode
-	loci_modes_file = fo.join_paths(config.schema_directory, ["loci_modes"])
-	if os.path.isfile(loci_modes_file) is True:
-		loci_modes = fo.pickle_loader(loci_modes_file)
-	else:
+	loci_modes_file = fo.join_paths(config.schema_directory, [gct.LOCI_MODES_BASENAME])
+	if not fo.is_file(loci_modes_file):
 		logger.info("Determining the allele size mode value for all loci...")
 		# Compute for all loci, not just for the subset of loci to call
-		loci_modes = compute_loci_modes(schema_loci, loci_modes_file)
+		cf.compute_loci_modes(config.schema_directory)
+	loci_modes = fo.pickle_loader(loci_modes_file)
 	logger.info(f"Loci allele size mode values stored in {loci_modes_file}")
 
 	# Check if schema contains folder with pre-computed hash tables
-	pre_computed_dir = fo.join_paths(config.schema_directory, ["pre_computed"])
-	if os.path.isdir(pre_computed_dir) is False:
-		logger.info("Could not find pre-computed hash tables used for exact matching.")
-		logger.info("Creating hash tables...")
+	allele_db = fo.join_paths(config.schema_directory, [gct.ALLELE_DB_BASENAME])
+	if not fo.is_file(allele_db):
+		logger.info("Did not find SQLite3 db with allele data.")
+		logger.info("Creating allele db...")
 		# Create hash tables for DNA and Protein exact matching
 		# This avoids translating all the schema alleles in each run
-		fo.create_directory(pre_computed_dir)
-		precompute_hash_tables(pre_computed_dir,
-							   schema_loci,
-							   config.translation_table,
-							   config.cpu_cores)
-	logger.info(f"Hash tables stored in {pre_computed_dir}")
+		allele_db = cf.build_allele_db(config.schema_directory, config.schema_directory, config.translation_table, config.cpu_cores)
+	logger.info(f"Allele db stored in {allele_db}")
 
 	# Perform allele calling
-	results = allele_calling(config, loci_to_call, temp_directory, pre_computed_dir, loci_modes.copy(), loci_finder)
+	results = allele_calling(config, loci_to_call, temp_directory, loci_finder)
 
+	sys.exit()
 ###############################
 
 	# Assign allele identifiers, add alleles to schema and create output files

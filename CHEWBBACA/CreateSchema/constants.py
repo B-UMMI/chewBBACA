@@ -70,7 +70,6 @@ CREATESCHEMA_CPU_CORES_DESCRIPTION = ("Number of CPU cores that will be used to 
 							 "resets to a lower value if it is equal to or exceeds the total "
 							 "number of available CPU cores).")
 
-
 # Proteins to cluster are divided into a maximum of 40 smaller groups in CreateSchema
 # Since we do not have pre-defined clusters during schema creation, dividing based on
 # the number of CPU cores would lead to variable results. Therefore, we use a fixed

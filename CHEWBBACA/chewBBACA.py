@@ -322,7 +322,7 @@ def run_create_schema():
 		# Captures stack trace automatically from sys.exc_info()
 		logger.exception("Process error:")
 		sys.exit(gval.ExitCode.GENERAL_ERROR)
-	
+
 	logger.success(f"Process completed successfully!")
 
 

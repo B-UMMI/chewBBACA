@@ -169,7 +169,7 @@ def write_clusters_tsv(clusters, outfile):
 				outfile.write(b"%b\t0\n" % rep_hex)
 				continue
 
-			seqids, scores = members
+			seqids, scores, seqlens = members
 			count = len(scores)
 			# Use memoryview to avoid allocating a new bytearray object each iteration
 			# memoryview creates a view pointing directly to the 16 bytes. no data copying

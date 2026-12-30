@@ -202,7 +202,7 @@ def apply_function_to_chunk(chunk_args):
 				if header is not None:
 					sequence = b"".join(seq_chunks)
 					current_results = function(sequence, *function_args)
-					results.append([header, current_results])
+					results.append((header, current_results))
 
 					# Reset header and seq_chunks
 					header = None
@@ -222,7 +222,7 @@ def apply_function_to_chunk(chunk_args):
 		if header is not None:
 			sequence = b"".join(seq_chunks)
 			current_results = function(sequence, *function_args)
-			results.append([header, current_results])
+			results.append((header, current_results))
 
 	return results
 
@@ -452,8 +452,9 @@ def cluster_proteins(input_fasta, kmer_size, window_size, clustering_threshold, 
 	clusters = {}
 	with Pool(processes=workers) as pool:
 		for chunk_results in tqdm(pool.imap(apply_function_to_chunk, clustering_inputs), total=len(clustering_inputs), desc="Clustering proteins"):
-			# For each (seqid, minimizers)
-			for seqid, minimizers in chunk_results:
+			# For each (seqid, (minimizers, seqlen))
+			for seqid, result in chunk_results:
+				minimizers, seqlen = result
 				raw_seqid_hash = binascii.unhexlify(seqid)
 				# Use the distinct minimizers (as in v354)
 				distinct_minimizers = set(minimizers)
@@ -468,11 +469,13 @@ def cluster_proteins(input_fasta, kmer_size, window_size, clustering_threshold, 
 						buff = clusters.get(repid)
 						if not buff:
 							# Store  raw 16-byte hashes of clustered sequences in a bytearray and score in array
-							clusters[repid] = (bytearray(), array("f"))
+							clusters[repid] = (bytearray(), array("f"), array("I"))
 						# Extend bytearray
 						clusters[repid][0].extend(raw_seqid_hash) # Append 16 raw bytes
-						# Add float to array
+						# Add score to first array
 						clusters[repid][1].append(score) # Append 1 float32 (4 bytes)
+						# Add sequence length to second array
+						clusters[repid][2].append(seqlen)
 				else:
 					if grow:
 						for m in distinct_minimizers:
@@ -498,38 +501,62 @@ def repfilter(cluster, threshold):
 	if members is None:
 		return repid, None
 
-	seqids, scores = members
+	seqids, scores, seqlens = members
 	mv = memoryview(seqids)
 	passing_seqids = bytearray()
 	passing_scores = array("f")
+	passing_seqlens = array("I")
+	excluded = set()
 
 	for i, score in enumerate(scores):
+		offset = i * 16
 		if score < threshold:
-			offset = i * 16
 			passing_seqids.extend(mv[offset : offset + 16])
 			passing_scores.append(score)
+			passing_seqlens.append(seqlens[i])
+		else:
+			excluded.add((bytes(mv[offset : offset + 16]), score, seqlens[i]))
 
 	if not passing_scores:
-		return repid, None
+		return repid, None, excluded
 
-	return repid, (passing_seqids, passing_scores)
+	return repid, (passing_seqids, passing_scores, passing_seqlens), excluded
 
 
-def apply_repfilter(clusters, repfilter_threshold, workers):
+def apply_repfilter(clusters, repfilter_threshold, workers, return_excluded=False):
 	""""""
 	function_to_apply = partial(repfilter, threshold=repfilter_threshold)
+	excluded = {}
 	filtered_clusters = {}
 	with Pool(processes=workers) as pool:
-		for result in tqdm(pool.imap(function_to_apply, clusters.items(), chunksize=1000), total=len(clusters), desc="Applying repfilter"):
+		for result in tqdm(pool.imap(function_to_apply, clusters.items(), chunksize=100), total=len(clusters), desc="Applying repfilter"):
 			filtered_clusters[result[0]] = result[1]
+			if return_excluded:
+				excluded[result[0]] = result[2]
 
-	return filtered_clusters
+	return filtered_clusters, excluded
 
 
 def init_fasta_index_worker(index_path):
 	""""""
 	global _worker_idx
 	_worker_idx = fao.fasta_index_handle(index_path)
+
+
+def create_minimizer_index(input_fasta, kmer_size, window_size):
+	""""""
+	records = fao.sequence_generator(input_fasta)
+	minimizer_index = {}
+	for rec in records:
+		sequence = bytes(rec.seq)
+		seqid = (rec.id).encode()
+		minimizers, _ = im.determine_minimizers(sequence, kmer_size, window_size)
+		# Add just the distinct minimizers (same as v354)
+		minimizers = set(minimizers)
+		for m in minimizers:
+			minimizer_index.setdefault(m, []).append(seqid)
+
+	return minimizer_index
 
 
 def intrafilter(cluster, kmer_size, window_size, threshold):
@@ -541,9 +568,10 @@ def intrafilter(cluster, kmer_size, window_size, threshold):
 	elif len(members[1]) == 1:
 		return repid, members
 
-	seqids, scores = members
+	seqids, scores, seqlens = members
 	passing_seqids = bytearray()
 	passing_scores = array("f")
+	passing_seqlens = array("I")
 
 	# Get protein sequences
 	cluster_prots = {}
@@ -552,20 +580,20 @@ def intrafilter(cluster, kmer_size, window_size, threshold):
 		current_record = _worker_idx.get_raw(current_seqid.hex())
 		header_end = current_record.find(b"\n")
 		sequence = current_record[header_end+1:].replace(b"\n", b"")
-		# Store the sequence, the score and the index
+		# Store the sequence, score, and index
 		cluster_prots[current_seqid] = (sequence, score, i)
 
 	seq_info = {}
 	minimizer_index = {}
 	# Create a kmer index for all clustered sequences except the representative
 	for seqid, info in cluster_prots.items():
-		minimizers = im.determine_minimizers(info[0], kmer_size, window_size)
+		minimizers, seqlen = im.determine_minimizers(info[0], kmer_size, window_size)
 		# Add just the distinct minimizers (same as v354)
 		minimizers = set(minimizers)
 		for m in minimizers:
 			minimizer_index.setdefault(m, []).append(seqid)
 		# Store minimizers, sequence size, score, and the index
-		seq_info[seqid] = [minimizers, len(info[0]), info[1], info[2]]
+		seq_info[seqid] = [minimizers, seqlen, info[1], info[2]]
 
 	# Compare all sequences
 	excluded = set()
@@ -584,8 +612,9 @@ def intrafilter(cluster, kmer_size, window_size, threshold):
 	for i in passed:
 		passing_seqids.extend(seqids[i * 16: (i + 1) * 16])
 		passing_scores.append(scores[i])
+		passing_seqlens.append(seqlens[i])
 
-	return repid, (passing_seqids, passing_scores)
+	return repid, (passing_seqids, passing_scores, passing_seqlens)
 
 
 def apply_intrafilter(clusters, protein_idx, kmer_size, window_size, intrafilter_threshold, workers):
@@ -607,7 +636,7 @@ def save_cluster_sequences(clusters, protein_idx_path, output_file):
 			hexlified_seqids = [repid.hex()]
 			# Singleton clusters have no members (None)
 			if members:
-				seqids, _ = members
+				seqids, _, _ = members
 				# Unpack each 16-byte seqid using struct
 				hexlified_seqids += [seqid.hex() for (seqid,) in struct.iter_unpack("16s", seqids)]
 
@@ -1129,44 +1158,50 @@ def find_protein_exact_matches(allele_db, protein_hashtable, cds_hashtable, dupl
 
 ####################
 
-def compute_self_scores(schema_directory, temp_directory, translation_table, workers):
+
+def translate_representatives(schema_directory, output_directory, translation_table, workers):
 	""""""
 	short_dir = fo.join_paths(schema_directory, ["short"])
 	short_files = fo.listdir(short_dir, full_path=True)
 	short_loci_files = fo.filter_by_extension(short_files, [".fasta"])[0]
-
-	# Create a temp directory to store files
-	selfscore_tempdir = fo.join_paths(temp_directory, ["selfscore_temp"])
-	fo.create_directory(selfscore_tempdir)
-
 	# Concatenate all files
-	concat_file = fo.join_paths(selfscore_tempdir, ["concat.fasta"])
+	concat_file = fo.join_paths(output_directory, ["concat.fasta"])
 	fo.concatenate_files(short_loci_files, concat_file)
 	# Translate
-	concat_translated_file = fo.join_paths(selfscore_tempdir, ["concat_translated.fasta"])
+	concat_translated_file = fo.join_paths(output_directory, ["concat_translated.fasta"])
 	# Set minimum length to 0 to avoid excluding any representative alleles
 	_, _, _ = translate_fasta(concat_file, concat_translated_file, translation_table, 0, workers, 8)
 
+	# Delete file with DNA sequences
+	fo.remove_files([concat_file])
+
+	return concat_translated_file
+
+
+def compute_self_scores(schema_directory, output_directory, translation_table, workers):
+	""""""
+	concat_translated_file = translate_representatives(schema_directory, output_directory, translation_table, workers)
+
 	# Use DIAMOND for all-vs-all alignment to get self-scores
 	# Create a DIAMOND database
-	diamond_db = fo.join_paths(selfscore_tempdir, ["concat_translated_db"])
+	diamond_db = fo.join_paths(output_directory, ["concat_translated_db"])
 	bw.make_diamond_db(concat_translated_file, diamond_db)
 
 	# All-vs-all alignment
-	diamond_outfile = fo.join_paths(selfscore_tempdir, ["diamond_results.tsv"])
+	diamond_outfile = fo.join_paths(output_directory, ["diamond_results.tsv"])
 	bw.run_diamond(concat_translated_file, diamond_db, diamond_outfile, workers)
-
-####### Need to add the DNA sequence length to the dict with self-scores
 
 	# Filter the results based on the BSR threshold
 	# Do a first pass to get the self-scores
 	self_scores = sm.extract_self_scores(diamond_outfile)
+	short_dir = fo.join_paths(schema_directory, ["short"])
 	self_scores_file = fo.join_paths(short_dir, ["self_scores"])
 	fo.pickle_dumper(self_scores, self_scores_file)
 
+	# Delete intermediate files
+	fo.remove_files([concat_translated_file, diamond_db+".dmnd", diamond_outfile])
+
 	return self_scores_file
-
-
 
 
 ####################
@@ -1280,177 +1315,3 @@ def compute_bsr(subject_score, query_score):
 	bsr = subject_score / query_score
 
 	return bsr
-
-
-def determine_self_scores(fasta_file, output_directory, makeblastdb_path,
-						  blast_path, db_type, blast_threads, blastdb_aliastool_path):
-	"""Compute the self-alignment raw score for sequences in a FASTA file.
-
-	Parameters
-	----------
-	fasta_file : str
-		Path to the FASTA file that contains the sequences.
-	output_directory : str
-		Path to the working directory.
-	makeblastdb_path : str
-		Path to the 'makeblastdb' executable.
-	blast_path : str
-		Path to the BLASTp/n executable.
-	db_type : str
-		Type of the database, nucleotide (nuc) or
-		protein (prot).
-	blast_threads : int
-		Number of threads/cores used to run BLAST.
-	blastdb_aliastool_path : str
-		Path to the blastalias_tool executable to convert
-		seqid files to binary format.
-
-	Returns
-	-------
-	self_scores : dict
-		Dictionary with sequence identifiers as keys and
-		tuples with the sequence length and the raw score
-		of the self-alignment as values.
-	"""
-	# Shorten sequence IDs to avoid issues with long identifiers when creating BLAST DBs
-	lcl_fasta = fo.join_paths(output_directory, [fo.file_basename(fasta_file, False)+'_LCL.fasta'])
-	# Return mapping between new short IDs and original IDs
-	_ = fao.integer_headers(fasta_file, lcl_fasta, start=1, limit=50000, prefix=gct.BLASTDB_LCL_PREFIX, id_map=True)
-	# Create BLAST database
-	blast_db_dir = fo.join_paths(output_directory, ['BLASTp_db'])
-	fo.create_directory(blast_db_dir)
-	blast_db = fo.join_paths(blast_db_dir, [fo.file_basename(lcl_fasta, False)])
-	# Will not work if file contains duplicates
-	db_std = bw.make_blast_db(makeblastdb_path, lcl_fasta, blast_db, db_type)
-	# Delete FASTA file with modified headers for database creation
-	fo.remove_files([lcl_fasta])
-
-	# Create a second FASTA file with the sequence ID format returned by BLAST ('SEQ' instead of 'lcl|SEQ')
-	seq_fasta = fo.join_paths(output_directory, [fo.file_basename(fasta_file, False)+'_SEQ.fasta'])
-	id_mapping = fao.integer_headers(fasta_file, seq_fasta, start=1, limit=50000, prefix=gct.BLASTDB_SEQ_PREFIX, id_map=True)
-
-	# Split Fasta file to BLAST short sequences (<30aa) separately
-	# only possible to have alleles <30aa with non-default schemas
-	above_outfile, below_outfile = fao.split_seqlength(seq_fasta,
-													   output_directory,
-													   gct.BLAST_TASK_THRESHOLD['blastp'])
-
-	total_seqids = above_outfile[0] + below_outfile[0]
-	all_seqids = above_outfile[1] + below_outfile[1]
-
-	if above_outfile[0] > 0:
-		above_outdir = fo.join_paths(output_directory, ['above'])
-		fo.create_directory(above_outdir)
-		# Divide FASTA file into groups of 100 sequences to reduce
-		# execution time for large sequence sets
-		split_fastas = fao.split_seqcount(above_outfile[2], above_outdir, 100)
-
-		# Create TXT with list of sequence identifiers
-		seqids_files = []
-		for f in split_fastas:
-			seqids = list(f[1])
-			seqids_file = fo.join_paths(above_outdir, [fo.file_basename(f[0], False)])
-			fo.write_lines(seqids, seqids_file)
-			seqids_files.append(seqids_file)
-
-		binary_seqid_files = []
-		for file in seqids_files:
-			binary_file = f'{file}.bin'
-			blast_std = bw.run_blastdb_aliastool(blastdb_aliastool_path,
-													file,
-													binary_file)
-			binary_seqid_files.append(binary_file)
-		seqids_files = binary_seqid_files
-	# This should not happen or be very rare, but just in case
-	else:
-		split_fastas = []
-
-	# Create directory to store results from final BLASTp
-	final_blastp_dir = fo.join_paths(output_directory, ['BLASTp_results'])
-	fo.create_directory(final_blastp_dir)
-	blast_outputs = ['{0}/{1}_blast_out.tsv'.format(final_blastp_dir,
-													fo.file_basename(file[0], False))
-					 for file in split_fastas]
-
-	# Add common arguments to all sublists
-	blast_inputs = [[blast_path, blast_db, file[0],
-					 blast_outputs[i], 1, 1,
-					 seqids_files[i], 'blastp', None,
-					 None, bw.run_blast]
-					for i, file in enumerate(split_fastas)]
-
-	# Add file with short sequences
-	if below_outfile[0] > 0:
-		seqids = below_outfile[1]
-		seqids_file = fo.join_paths(output_directory, [fo.file_basename(below_outfile[2], False)])
-		fo.write_lines(seqids, seqids_file)
-
-		binary_file = f'{seqids_file}.bin'
-		blast_std = bw.run_blastdb_aliastool(blastdb_aliastool_path,
-												seqids_file,
-												binary_file)
-		seqids_file = binary_file
-
-		below_blastout = '{0}/{1}_blastout.tsv'.format(final_blastp_dir,
-														fo.file_basename(below_outfile[2], False))
-		blast_outputs.append(below_blastout)
-		blast_inputs.append([blast_path, blast_db, below_outfile[2],
-							 below_blastout, 1, 1,
-							 seqids_file, 'blastp-short', None,
-							 None, bw.run_blast])
-
-	blast_results = mo.map_async_parallelizer(blast_inputs,
-											  mo.function_helper,
-											  blast_threads)
-
-	# Concatenate files with BLASTp results
-	blast_output = fo.join_paths(final_blastp_dir, ['blastout_concat.tsv'])
-	blast_output = fo.concatenate_files(blast_outputs, blast_output)
-
-	current_results = fo.read_tabular(blast_output)
-	self_results = [line for line in current_results if line[0] == line[4]]
-	self_scores = {}
-	for line in self_results:
-		# Multiply by 3 to get DNA sequence length
-		# Add 3 to count stop codon
-		dna_length = (int(line[3])*3)+3
-		self_scores[line[0]] = (dna_length, float(line[6]))
-
-	# Determine if we got the score for all representatives
-	if len(self_scores) < total_seqids:
-		missing = [seqid
-				   for seqid in all_seqids
-				   if seqid not in [line[0] for line in self_results]]
-		# Index FASTA file
-		concat_reps_index = fao.index_fasta(seq_fasta)
-		# Get all representatives that do not have a self-score
-		for seqid in missing:
-			current_rep = concat_reps_index[seqid]
-			record = fao.fasta_str_record(gct.FASTA_RECORD_TEMPLATE, [current_rep.id, str(current_rep.seq)])
-			rep_file = fo.join_paths(output_directory, [f'{current_rep.id}_solo.fasta'])
-			fo.write_lines([record], rep_file)
-			# Create file with representative seqid to only compare against self
-			id_file = fo.join_paths(output_directory, [f'{current_rep.id}_ids.txt'])
-			fo.write_lines([current_rep.id], id_file)
-
-			binary_file = f'{id_file}.bin'
-			blast_std = bw.run_blastdb_aliastool(blastdb_aliastool_path,
-													id_file,
-													binary_file)
-			id_file = binary_file
-			rep_blastout = fo.join_paths(output_directory, [f'{current_rep.id}_blastout.tsv'])
-			# Cannot get self-alignemnt for some sequences if composition-based stats is enabled
-			blast_std = bw.run_blast(blast_path, blast_db, rep_file,
-									 rep_blastout, 1, 1,
-									 id_file, 'blastp', None, 0)
-			rep_results = fo.read_tabular(rep_blastout)
-			if len(rep_results) > 0:
-				dna_length = (int(rep_results[0][3])*3)+3
-				self_scores[rep_results[0][0]] = (dna_length, float(rep_results[0][6]))
-			else:
-				print(f'Could not determine the self-alignment raw score for {rep_results[0][0]}')
-
-	# Convert back to original IDs
-	self_scores = {id_mapping[k]: v for k, v in self_scores.items()}
-
-	return self_scores

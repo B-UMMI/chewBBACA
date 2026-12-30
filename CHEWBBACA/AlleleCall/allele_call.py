@@ -32,6 +32,7 @@ from CHEWBBACA.utils import (blast_wrapper as bw,
 								core_functions as cf,
 								file_operations as fo,
 								fasta_operations as fao,
+								sequence_clustering as sc,
 								sequence_manipulation as sm,
 								iterables_manipulation as im,
 								multiprocessing_operations as mo)
@@ -1863,7 +1864,6 @@ def allele_calling(config, loci_to_call, temp_directory, loci_finder):
 
 		return template_dict
 
-#################
 	# Determine self-score for representatives if file is missing
 	self_score_file = fo.join_paths(config.schema_directory, ["short", "self_scores"])
 	if os.path.isfile(self_score_file) is False:
@@ -1876,22 +1876,13 @@ def allele_calling(config, loci_to_call, temp_directory, loci_finder):
 
 	self_scores = fo.pickle_loader(self_score_file)
 
-	print(self_scores, len(self_scores))
-
-	sys.exit()
-
 	# Create directory to store clustering data
-	clustering_dir = fo.join_paths(temp_directory, ["3_clustering"])
+	clustering_dir = fo.join_paths(temp_directory, ["4_clustering"])
 	fo.create_directory(clustering_dir)
 
 	# Translate schema representatives to create minimizer index
 	logger.info("Translating schema representative alleles...")
-	rep_dir = fo.join_paths(config.schema_directory, ["short"])
-	rep_full_list = fo.listdir(rep_dir, full_path=True)
-	rep_full_list = fo.filter_by_extension(rep_full_list, [".fasta"])[0]
-	protein_files = mo.parallelize_function(fao.translate_fasta, rep_full_list,
-											[reps_protein_dir, config.translation_table, False],
-											config.cpu_cores)
+	concat_reps = cf.translate_representatives(config.schema_directory, clustering_dir, config.translation_table, config.cpu_cores)
 
 	# # Translated representative FASTA files mapped to loci basenames
 	# # This should not return any paths as NoneType because all schema files should include only translatable alleles
@@ -1904,105 +1895,135 @@ def allele_calling(config, loci_to_call, temp_directory, loci_finder):
 	# makeblastdb_path = fo.join_paths(config.blast_path, [gct.MAKEBLASTDB_ALIAS])
 	# blastdb_aliastool_path = fo.join_paths(config.blast_path, [gct.BLASTDB_ALIASTOOL_ALIAS])
 
-	# # Concatenate representative FASTA files
-	# concat_reps = fo.join_paths(reps_protein_dir, ["loci_to_call_translated_representatives.fasta"])
-	# fo.concatenate_files(repprot_fastas, concat_reps)
+	# Create minimizer index for representatives
+	logger.info("Creating minimizer index for representative alleles...")
+	minimizer_index = cf.create_minimizer_index(concat_reps, config.validated_clustering_options.word_size, config.validated_clustering_options.window_size)
+	logger.info(f"Created index with {len(minimizer_index)} distinct minimizers for {len(config.loci_list[0][0])} loci.")
+
+	# Protein clustering
+	# Do not need to sort proteins because the number of clusters and cluster representatives is already defined
+	logger.info(f"Clustering {len(unclassified_digests)} distinct proteins...")
+	logger.info(f"Saving clustering results to {clustering_dir}")
+
+	# Do not need to import distinct protein sequences
+	# Divide file into chunks and update a single object with cluster data
+	logger.info("Clustering proteins...")
+	clusters = cf.cluster_proteins(distinct_minus_proteinexact_file,
+								   config.validated_clustering_options.word_size,
+								   config.validated_clustering_options.window_size,
+								   config.validated_clustering_options.clustering_similarity,
+								   minimizer_index,
+								   False,
+								   1,
+								   config.cpu_cores,
+								   8)
+
+	# Determine number of clustered sequences
+	total_clustered = 0
+	for k, v in clusters.items():
+		total_clustered += len(v[1])
+
+	logger.info(f"Clustered {total_clustered} proteins into {len(clusters)} clusters.")
+	logger.info(f"{len(unclassified_digests)-total_clustered} distinct proteins were not added to any cluster.")
+
+	# Save clusters to TSV file
+	clusters_outfile = fo.join_paths(clustering_dir, ["clusters.tsv"])
+	sc.write_clusters_tsv(clusters, clusters_outfile)
 
 #################
 
-	# Create minimizer index for representatives
-	logger.info("Creating minimizer index for representative alleles...")
-	representatives = im.kmer_index(concat_reps, 5)
-	logger.info(f"Created index with {len(representatives)} distinct minimizers for {len(config.loci_list[0][0])} loci.")
+	# Classify based on high similarity to cluster representatives
+	logger.info("Classifying proteins highly similar to the cluster representative...")
+	clusters, repfilter_excluded = cf.apply_repfilter(clusters, config.validated_clustering_options.representative_filter, config.cpu_cores, return_excluded=True)
+	# Save clusters to TSV file
+	repfiltered_clusters_outfile = fo.join_paths(clustering_dir, ["repfiltered_clusters.tsv"])
+	sc.write_clusters_tsv(clusters, repfiltered_clusters_outfile)
 
-	# Import unclassified proteins
-	proteins = fao.import_sequences(unique_pfasta)
-	# Cluster proteins into representative clusters
-	logger.info("Clustering proteins...")
-	# Define input group size based on number of available CPU cores
-	group_size = math.ceil(len(proteins)/config.cpu_cores)
-	cs_results = cf.cluster_sequences(proteins,
-									  config.validated_clustering_options.word_size,
-									  config.validated_clustering_options.window_size,
-									  config.validated_clustering_options.clustering_similarity,
-									  representatives,
-									  False,
-									  1,
-									  30,
-									  clustering_dir,
-									  config.cpu_cores,
-									  group_size,
-									  False)
+	# Merge excluded for same locus representatives
+	merged_excluded = {}
+	for k, v in repfilter_excluded.items():
+		locus_id, allele_id = k.split(b"_", 1)
+		replen = self_scores[k][1]
+		# Store seqid, score, seqlen, repid, and replen
+		# Use trailing comma instead of tuple() to avoid converting b"1" to 49, etc
+		matches = [m+(allele_id, replen,) for m in v]
+		merged_excluded.setdefault(locus_id, []).extend(matches)
 
-	# Exclude singletons (>0 because clusters do not include representative)
-	clusters = {k: v for k, v in cs_results.items() if len(v) > 0}
-	# Determine number of clustered sequences
-	distinct_clustered = set()
-	for k, v in clusters.items():
-		distinct_clustered = distinct_clustered.union(set([s[0] for s in v]))
-	total_clustered = len(distinct_clustered)
-	logger.info(f"Clustered {total_clustered} proteins into {len(clusters)} clusters.")
-	logger.info(f"{len(proteins)-total_clustered} proteins were not added to any cluster.")
+	# Sort hits per locus by order of decreasing score
+	for k, v in merged_excluded.items():
+		merged_excluded[k] = sorted(v, key=lambda x: x[1], reverse=True)
 
-	# Create Fasta file and index for unclassified proteins and schema representatives
-	distinct_prots = fo.join_paths(clustering_dir, ["distinct_proteins.fasta"])
-	fo.concatenate_files([unique_pfasta, concat_reps], distinct_prots)
-	# Index file with SeqIO.index
-	distinct_prots_index = fao.index_fasta(distinct_prots)
+	# Select matches with highest score for each target
+	for k, v in merged_excluded.items():
+		# Select each target's best match per locus
+		seen = set()
+		best_matches = []
+		# Only get the best raw score for each target
+		# Matches must be sorted by order of decreasing score
+		for m in v:
+			if m[0] not in seen:
+				best_matches.append(m)
 
-	# Shorten sequence IDs to avoid issues with long identifiers when creating BLAST DBs
-	lcl_distinct_prots = fo.join_paths(clustering_dir, ["distinct_proteins_LCL.fasta"])
-	# Return mapping between new short IDs and original IDs
-	# Use 'SEQ' as prefix to avoid issues where makeblastdb modifies the IDs
-	_ = fao.integer_headers(distinct_prots, lcl_distinct_prots, start=1, limit=50000, prefix=gct.BLASTDB_LCL_PREFIX, id_map=True)
-	# Create BLAST database for distinct proteins
-	blast_db_dir = fo.join_paths(clustering_dir, ["BLASTp_db"])
-	fo.create_directory(blast_db_dir)
-	blast_db = fo.join_paths(blast_db_dir, ["distinct_proteins"])
-	db_std = bw.make_blast_db(makeblastdb_path, lcl_distinct_prots, blast_db, "prot")
-	# Delete FASTA file with LCL IDs
-	fo.remove_files([lcl_distinct_prots])
+		merged_excluded[k] = best_matches
 
-	# Create a second FASTA file with the sequence ID format returned by BLAST ('SEQ' instead of 'lcl|SEQ')
-	seq_distinct_prots = fo.join_paths(clustering_dir, ["distinct_proteins_SEQ.fasta"])
-	id_mapping = fao.integer_headers(distinct_prots, seq_distinct_prots, start=1, limit=50000, prefix=gct.BLASTDB_SEQ_PREFIX, id_map=True)
-	# Return inverse mapping to convert original IDs to renamed IDs for BLASTp
-	inverse_id_mapping = im.invert_dictionary(id_mapping)
+	print(merged_excluded, len(merged_excluded))
+	sys.exit()
+
+	### For each locus, expand each match by linking the protein hash to the DNA hashes
+	### and the lists of genome IDs for the CDSs that code for the protein
+	### Iterate over each genome ID to assign classifications
+
+
+
+
+#################
+
+#### Need to exclude seqids classified by clustering from unclassified_digests
+
+	# Create a FASTA file with the remaining sequences in the clusters
+	logger.info("Creating a FASTA file with the remaining sequences in the clusters...")
+	clusters_outfasta = fo.join_paths(clustering_dir, ["filtered_clusters.fasta"])
+	cf.save_cluster_sequences(clusters, index_file, clusters_outfasta)
+	logger.info(f"Saved clustered sequences to {clusters_outfasta}")
+
+	# Create DIAMOND database
+	diamond_db = fo.join_paths(clustering_dir, ["distinct_prots_db"])
+	bw.make_diamond_db(distinct_prots, diamond_db)
+
+#################
+	
+	
+	# # Concatenate distinct proteins and translated representatives
+	# distinct_prots = fo.join_paths(clustering_dir, ["distinct_proteins_plus_representatives.fasta"])
+	# fo.concatenate_files([distinct_protein_file, concat_reps], distinct_prots)
+	# # Index file
+	# distinct_prots_index = fao.index_fasta_ondisk(distinct_prots)
+
+
 
 	# BLASTp if there are clusters with n>1
-	excluded = []
-	if len(clusters) > 0:
-		# BLAST representatives against clustered sequences
-		logger.info("Aligning cluster representatives against clustered proteins...")
-		blast_results, blast_results_dir = cf.blast_clusters(clusters, seq_distinct_prots,
-															 inverse_id_mapping,
-															 clustering_dir, blast_db,
-															 blastp_path,
-															 config.cpu_cores,
-															 blastdb_aliastool_path,
-															 True)
+	# excluded = []
+	# if len(clusters) > 0:
 
-		blast_files = im.flatten_list(blast_results)
-
-		# Concatenate files based on locus identifier included in file paths
-		blast_merged_dir = fo.join_paths(blast_results_dir, ["concatenated"])
-		fo.create_directory(blast_merged_dir)
-		concatenated_files = merge_blast_results(blast_files, blast_merged_dir, loci_finder)
+		# # Concatenate files based on locus identifier included in file paths
+		# blast_merged_dir = fo.join_paths(blast_results_dir, ["concatenated"])
+		# fo.create_directory(blast_merged_dir)
+		# concatenated_files = merge_blast_results(blast_files, blast_merged_dir, loci_finder)
 
 		# Select best hit per target, filter based on BSR, expand matches
 		# and get relevant data for classification
-		loci_results = {}
-		blast_matches_dir = fo.join_paths(clustering_dir, ["match_data"])
-		fo.create_directory(blast_matches_dir)
-		for file in concatenated_files:
-			locus_id = fo.file_basename(file).split("_concatenated")[0]
-			# Get best match per target
-			# Convert back to original seqids using id_mapping
-			best_matches = select_highest_scores(file, id_mapping)
-			best_matches = list(best_matches.values())
+		# loci_results = {}
+		# blast_matches_dir = fo.join_paths(clustering_dir, ["match_data"])
+		# fo.create_directory(blast_matches_dir)
+		# for file in concatenated_files:
+		# 	locus_id = fo.file_basename(file).split("_concatenated")[0]
+		# 	# Get best match per target
+		# 	# Convert back to original seqids using id_mapping
+		# 	best_matches = select_highest_scores(file, id_mapping)
+		# 	best_matches = list(best_matches.values())
 			# Exclude results in the BSR+0.1 threshold
 			# to process representative candidates in later stage
-			match_info = process_blast_results(best_matches, config.blast_score_ratio+0.1, self_scores)
+			# match_info = process_blast_results(best_matches, config.blast_score_ratio+0.1, self_scores)
 			# Expand distinct protein matches to all inputs
 			# that contain a CDS that encodes the protein
 			locus_results = expand_matches(match_info, distinct_prots_index, dna_index,

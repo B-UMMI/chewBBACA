@@ -291,7 +291,7 @@ def create_schema_seed(config):
 
 	# Exclude based on high similarity to cluster representatives
 	logger.info("Excluding proteins highly similar to the cluster representative...")
-	clusters = cf.apply_repfilter(clusters, config.validated_clustering_options.representative_filter, config.cpu_cores)
+	clusters, _ = cf.apply_repfilter(clusters, config.validated_clustering_options.representative_filter, config.cpu_cores)
 	# Save clusters to TSV file
 	repfiltered_clusters_outfile = fo.join_paths(clustering_dir, ["repfiltered_clusters.tsv"])
 	sc.write_clusters_tsv(clusters, repfiltered_clusters_outfile)

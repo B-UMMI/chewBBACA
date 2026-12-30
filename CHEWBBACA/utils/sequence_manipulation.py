@@ -416,7 +416,7 @@ def extract_self_scores(diamond_outfile):
 		for line in infile:
 			qseqid, qlen, sseqid, slen, _, score = line.split("\t")
 			if qseqid == sseqid:
-				self_scores[qseqid] = float(score)
+				self_scores[qseqid.encode()] = (float(score), int(qlen))
 
 	return self_scores
 
@@ -451,7 +451,7 @@ def apply_bsr(diamond_outfile, self_scores, bsr_threshold):
 			# It is possible to not have a self-score for some queries
 			# This issue occurs less frequently with DIAMOND than with BLAST
 			try:
-				self_score = self_scores[qseqid]
+				self_score = self_scores[qseqid][0]
 				hit_bsr = float(score)/self_score
 				if hit_bsr >= bsr_threshold:
 					# The length values need to be converted to int

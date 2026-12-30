@@ -564,7 +564,7 @@ def determine_minimizers(sequence, k, w):
 		if kmer_pos >= w - 1:
 			minimizers.add(window[0][1])
 
-	return minimizers
+	return minimizers, len(sequence)
 
 
 def decode_str(str_list, encoding):
@@ -658,58 +658,6 @@ def find_missing(integer_list):
 	missing_integers = sorted(set(range(first, last+1)).difference(integer_list))
 
 	return missing_integers
-
-
-# Add new parameter that accepts method to sample kmers
-def kmer_index(fasta_file, word_size, fasta=True):
-	"""Create a k-mer index from a set of sequences in a FASTA file.
-
-	Parameters
-	----------
-	fasta_file : str
-		Path to a Fasta file.
-	word_size : int
-		Value k for the k-mer size.
-	fasta : bool
-		True if input is a FASTA file, False if it is a dictionary
-		with sequence identifiers as keys and sequences as values.
-
-	Returns
-	-------
-	kmers_mapping : dict
-		Dictionary with k-mers as keys and the
-		list of sequence identifiers of the
-		sequences that contain the kmers as
-		values.
-	seqs_kmers : dict
-		Dictionary with sequence identifiers
-		as keys and the set of distinct k-mers
-		for each sequence as values.
-	"""
-	if fasta is True:
-		sequences = fao.sequence_generator(fasta_file)
-	else:
-		sequences = fasta_file
-
-	kmers_mapping = {}
-	for record in sequences:
-		try:
-			seqid = record
-			sequence = sequences[record]
-		except Exception as e:
-			seqid = record.id
-			sequence = str(record.seq)
-
-		minimizers = determine_minimizers(sequence, word_size,
-										  word_size, position=False)
-		kmers = set(minimizers)
-
-		# Create dictionary with kmers as keys and list
-		# of sequences with given kmers as values
-		for kmer in kmers:
-			kmers_mapping.setdefault(kmer, []).append(seqid)
-
-	return kmers_mapping
 
 
 def contained_terms(iterable, terms):
